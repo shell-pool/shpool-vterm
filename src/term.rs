@@ -670,6 +670,7 @@ test_pub! {
         pub erase_to_start_of_line: ControlCode,
         pub erase_line: ControlCode,
         pub device_status_report: ControlCode,
+        pub primary_device_attributes: ControlCode,
         pub unset_scroll_region: ControlCode,
         pub enable_scroll_region_origin_mode: ControlCode,
         pub disable_scroll_region_origin_mode: ControlCode,
@@ -1239,6 +1240,11 @@ test_pub! {
                 params: smallvec![smallvec![6]],
                 intermediates: smallvec![],
                 action: 'n',
+            },
+            primary_device_attributes: ControlCode::CSI {
+                params: smallvec![],
+                intermediates: smallvec![],
+                action: 'c',
             },
             unset_scroll_region: ControlCode::CSI {
                 params: smallvec![],

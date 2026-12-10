@@ -35,11 +35,15 @@ mod visibility;
 mod log;
 
 mod altscreen;
+mod attach;
 mod cell;
 mod charset;
+mod kitty;
 mod line;
 mod screen;
 mod scrollback;
+
+pub use attach::{AttachStep, Attacher};
 
 #[cfg(not(feature = "unstable-internal-test"))]
 mod term;
@@ -72,6 +76,12 @@ pub struct Term {
     parser: vte::Parser,
     state: State,
     logger: log::Context,
+    /// The id of the `Attacher` that is allowed to drive an attach
+    /// handshake. Zero until the first one gets made.
+    attach_id: u64,
+    /// Whether the attached terminal acked the kitty keyboard protocol
+    /// during its attach handshake.
+    kitty_supported: bool,
 }
 
 impl Term {
@@ -88,7 +98,23 @@ impl Term {
             parser: vte::Parser::new(),
             state: State::new(scrollback_lines, size),
             logger: log::Context::None,
+            attach_id: 0,
+            kitty_supported: false,
         }
+    }
+
+    /// Begin attaching a terminal. The returned [`Attacher`] probes the
+    /// terminal for the extensions it supports, then restores `region`
+    /// into it. See [`Attacher`] for how to drive it.
+    ///
+    /// This supersedes any `Attacher` made earlier, which will stop the
+    /// next time it is stepped.
+    pub fn attacher(&mut self, region: ContentRegion) -> Attacher {
+        let attacher = Attacher::new(region);
+        self.attach_id = attacher.id();
+        // Nothing is known about the new terminal until it answers.
+        self.kitty_supported = false;
+        attacher
     }
 
     /// Attach a tag to this term to help uniquely identify it
@@ -133,7 +159,7 @@ impl Term {
         self.state.screen.set_scrollback_lines(scrollback_lines);
     }
 
-    /// Process the given chunk of input. This should be the data read off
+    /// Process the given chunk of pty output. This should be the data read off
     /// a pty running a shell.
     pub fn process(&mut self, buf: &[u8]) {
         self.parser.advance(&mut self.state, buf);
@@ -143,6 +169,11 @@ impl Term {
     /// escape sequences. The contents buffer will be prefixed with
     /// a reset code, so inputing this to any terminal emulator will
     /// reset the emulator to the contents of this Term instance.
+    ///
+    /// This asks nothing of the terminal being restored into, so it cannot
+    /// handle state that depends on what that terminal supports, like the
+    /// kitty keyboard protocol. [`Term::attacher`] can. Use one or the
+    /// other for an attach, not both.
     pub fn contents(&self, dump_region: ContentRegion) -> Vec<u8> {
         let mut buf = vec![];
         let controls = term::control_codes();
@@ -264,6 +295,28 @@ impl Term {
     #[cfg(feature = "unstable-internal-test")]
     pub fn reverse_screen(&self) -> bool {
         self.state.modes.contains(Modes::REVERSE_SCREEN)
+    }
+
+    /// The kitty keyboard flags that the app has asked for on the active
+    /// screen.
+    #[cfg(feature = "unstable-internal-test")]
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.state.kitty_flags()
+    }
+
+    /// Whether the attached terminal acked the kitty keyboard protocol
+    /// during its attach handshake.
+    #[cfg(feature = "unstable-internal-test")]
+    pub fn kitty_keyboard_supported(&self) -> bool {
+        self.kitty_supported
+    }
+
+    /// Whether the attached terminal should be sending keys in the kitty
+    /// encoding, which takes both the terminal supporting the protocol and
+    /// the app asking for it.
+    #[cfg(feature = "unstable-internal-test")]
+    pub fn kitty_keyboard_mode(&self) -> bool {
+        self.kitty_supported && self.state.kitty_flags() != 0
     }
 }
 
@@ -417,6 +470,8 @@ struct State {
     /// starting at col 9, but they can be directly manipulated by certain
     /// control codes as well.
     tabstops: BitVec,
+    /// The kitty keyboard protocol flags the app has asked for.
+    kitty_keyboard: kitty::Keyboard,
     logger: log::Context,
 }
 
@@ -449,6 +504,7 @@ impl State {
             mouse_modes: [false; MOUSE_MODES.len()],
             charsets: Charsets::default(),
             tabstops: bitvec![0; size.width],
+            kitty_keyboard: kitty::Keyboard::default(),
             last_print_char: None,
             logger: log::Context::None,
         };
@@ -459,6 +515,16 @@ impl State {
     fn set_logger(&mut self, logger: log::Context) {
         self.screen.set_logger(logger.clone());
         self.logger = logger;
+    }
+
+    /// The kitty keyboard flags in force on the active screen. Zero means
+    /// the legacy key encoding.
+    fn kitty_flags(&self) -> u8 {
+        self.kitty_keyboard.stack(self.screen.alt_active()).current()
+    }
+
+    fn kitty_stack_mut(&mut self) -> &mut kitty::FlagStack {
+        self.kitty_keyboard.stack_mut(self.screen.alt_active())
     }
 
     /// The colors that the blanks left behind by erasing, inserting blanks
@@ -1409,6 +1475,26 @@ impl vte::Perform for State {
             }
             // SCORC (Restore Cursor, CSI u), which is DECRC all over again.
             'u' if plain => self.restore_cursor(),
+            // The kitty keyboard protocol's push, pop and set, which act on
+            // the flags of the active screen.
+            'u' if intermediates == [b'>'] => {
+                let flags = param_or(&mut params_iter, 0);
+                self.kitty_stack_mut().push(flags);
+            }
+            'u' if intermediates == [b'<'] => {
+                let n = param_or(&mut params_iter, 1) as usize;
+                self.kitty_stack_mut().pop(n);
+            }
+            'u' if intermediates == [b'='] => {
+                let flags = param_or(&mut params_iter, 0);
+                let mode = param_or(&mut params_iter, 1);
+                if !self.kitty_stack_mut().set(flags, mode) {
+                    warn!(self.logger, "unhandled kitty keyboard set mode {}", mode);
+                }
+            }
+            'u' if intermediates == [b'?'] => {
+                debug!(self.logger, "ignoring kitty keyboard query, that's the real terminal's job")
+            }
 
             // TBC (Tabulation Clear, CSI 3 g, CSI 0 g, CSI g)
             'g' if plain => {
