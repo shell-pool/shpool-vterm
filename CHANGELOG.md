@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.10](https://github.com/shell-pool/shpool-vterm/compare/v0.2.9...v0.2.10) - 2026-12-14
+
+### Added
+
+- handle lone mod keys
+- handle kitty key events, alt keys and text
+- add basic kitty keyboard support
+- port keybinding engine over to key scanner
+- add scanner API
+- start restoring kitty keyboard mode
+- add new attacher API
+
+### Other
+
+- document fused keybinding issue
+
 ## [0.2.9](https://github.com/shell-pool/shpool-vterm/compare/v0.2.8...v0.2.9) - 2026-10-22
 
 ### Added
