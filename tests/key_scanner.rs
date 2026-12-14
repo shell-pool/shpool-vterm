@@ -957,6 +957,52 @@ fn other_keys_that_type_no_text_still_end_a_binding() {
     assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
 }
 
+/// Scan `input` with a scanner for `term` that has `binding` bound, and say
+/// how many times the binding got pressed.
+fn presses(term: &Term, binding: &str, input: &[u8]) -> usize {
+    let mut scanner = try_scanner_for(term, &[(binding, Action::NoOp)]).expect("a binding");
+    scan_chunks(&mut scanner, &[input]).actions.len()
+}
+
+// Tab sends the byte that Ctrl-i did before the kitty keyboard protocol, so
+// a binding cannot tell them apart. Under the protocol Tab only stops
+// pressing the binding once the terminal sends Tab as a key of its own.
+#[test]
+fn ctrl_i_binding_goes_off_on_tab() {
+    let tab = b"\t";
+    let kitty_tab = input![ControlCodes::kitty_keyboard_key(b'\t'.into(), None)];
+
+    assert_eq!(presses(&new_term(), "Ctrl-i", tab), 1);
+    for term in [kitty_term(DISAMBIGUATE), kitty_term(DISAMBIGUATE | REPORT_ALL_KEYS)] {
+        assert_eq!(presses(&term, "Ctrl-i", tab), 1);
+        assert_eq!(presses(&term, "Ctrl-i", &kitty_ctrl(b'i')), 1);
+        assert_eq!(presses(&term, "Ctrl-i", &kitty_tab), 0);
+    }
+}
+
+// The same goes for Ctrl-[ and Esc, along with the escape codes that start
+// with the byte that Esc sends, like an up arrow.
+#[test]
+fn ctrl_left_bracket_binding_goes_off_on_escape_codes() {
+    let up_arrow = b"\x1b[A";
+    let kitty_escape = input![ControlCodes::kitty_keyboard_key(0x1b, None)];
+
+    for term in [new_term(), kitty_term(DISAMBIGUATE)] {
+        assert_eq!(presses(&term, "Ctrl-[", up_arrow), 1);
+    }
+    assert_eq!(presses(&kitty_term(DISAMBIGUATE), "Ctrl-[", &kitty_ctrl(b'[')), 1);
+    assert_eq!(presses(&kitty_term(DISAMBIGUATE), "Ctrl-[", &kitty_escape), 0);
+}
+
+// Ctrl-2 sent the byte that Ctrl-Space does before the kitty keyboard
+// protocol, and stays the same chord under it.
+#[test]
+fn ctrl_2_presses_a_ctrl_space_binding() {
+    assert_eq!(presses(&new_term(), "Ctrl-Space", &[CTRL_SPACE]), 1);
+    assert_eq!(presses(&kitty_term(DISAMBIGUATE), "Ctrl-Space", &kitty_ctrl(b'2')), 1);
+    assert_eq!(presses(&kitty_term(DISAMBIGUATE), "Ctrl-2", &kitty_ctrl(b' ')), 1);
+}
+
 /// The bindings that the slicing properties scan for, which between them
 /// have keys that are control bytes, plain text and the ESC byte.
 fn slicing_scanner(term: &Term) -> KeyScanner<Action> {

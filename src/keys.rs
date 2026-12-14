@@ -33,6 +33,28 @@ bitflags::bitflags! {
 }
 
 /// A key, along with the modifier keys held down while it is pressed.
+///
+/// # Keys that share a chord
+///
+/// A chord is told by the byte that it sends outside of the kitty keyboard
+/// protocol, and some chords share theirs with other keys. A binding gets
+/// pressed by any key that sends the byte of its chord:
+///
+/// * `Ctrl-i` is also Tab, `Ctrl-m` is also Enter, and `Ctrl-?` is also
+///   Backspace. On terminals that send it that way, `Ctrl-h` is Backspace too.
+/// * `Ctrl-[` is also Esc, and with that the start of every escape code, like
+///   the ones that arrow keys send.
+/// * `Ctrl-Space`, `Ctrl-@` and `Ctrl-2` are all the same chord. So are
+///   `Ctrl-[` and `Ctrl-3`, `Ctrl-\` and `Ctrl-4`, `Ctrl-]` and `Ctrl-5`,
+///   `Ctrl-^` and `Ctrl-6`, `Ctrl-_` and `Ctrl-7`, and `Ctrl-?`, `Ctrl-8` and
+///   `Ctrl-0`.
+///
+/// The kitty keyboard protocol could tell all of these apart, but the
+/// chords in the last group stay the same chord under it. Tab, Enter,
+/// Backspace and Esc only stop pressing a binding while the terminal sends
+/// them as keys of that protocol, which is up to what the app running in
+/// the terminal has asked for. A binding with one of these chords should
+/// be expected to go off on the other keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Chord {
     key: char,
