@@ -38,12 +38,14 @@ mod altscreen;
 mod attach;
 mod cell;
 mod charset;
+mod keys;
 mod kitty;
 mod line;
 mod screen;
 mod scrollback;
 
 pub use attach::{AttachStep, Attacher};
+pub use keys::{BindingError, Chord, KeyScanner, Mods, Scanned};
 
 #[cfg(not(feature = "unstable-internal-test"))]
 mod term;
@@ -115,6 +117,20 @@ impl Term {
         // Nothing is known about the new terminal until it answers.
         self.kitty_supported = false;
         attacher
+    }
+
+    /// Make a scanner for the input that an attached terminal sends, which
+    /// takes key bindings out of the input and reports the actions they are
+    /// bound to. See [`KeyScanner`] for how to use it.
+    ///
+    /// Each binding is the chords to press, one after another, and the
+    /// action to report once they have been. Make a new scanner for every
+    /// terminal that attaches.
+    pub fn key_scanner<A: Clone>(
+        &self,
+        bindings: impl IntoIterator<Item = (Vec<Chord>, A)>,
+    ) -> Result<KeyScanner<A>, BindingError> {
+        KeyScanner::new(bindings)
     }
 
     /// Attach a tag to this term to help uniquely identify it
