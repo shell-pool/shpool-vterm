@@ -175,8 +175,23 @@ impl Term {
     /// kitty keyboard protocol. [`Term::attacher`] can. Use one or the
     /// other for an attach, not both.
     pub fn contents(&self, dump_region: ContentRegion) -> Vec<u8> {
+        self.restore_buffer(dump_region, false)
+    }
+
+    /// Build the buffer that `contents` returns. With `kitty`, the terminal
+    /// is known to support the kitty keyboard protocol, so the buffer also
+    /// resets its keyboard flags and replays the ones the app asked for.
+    fn restore_buffer(&self, dump_region: ContentRegion, kitty: bool) -> Vec<u8> {
         let mut buf = vec![];
         let controls = term::control_codes();
+        let keyboard = &self.state.kitty_keyboard;
+
+        // Each screen has keyboard flags of its own, and the terminal
+        // could be on either one. If it is on the alt screen, this is the
+        // only chance to reset the flags there.
+        if kitty {
+            controls.kitty_keyboard_reset.term_input_into(&mut buf);
+        }
 
         // Reset alone does not terminate active links, so before
         // we issue a reset, we'll issue an end link to fully
@@ -234,6 +249,13 @@ impl Term {
         // LNM makes Enter send CR LF. It makes LF do a CR too, but painting
         // always sends CR LF anyway.
         controls.disable_linefeed_newline_mode.term_input_into(&mut buf);
+        // The main screen's keyboard flags go in here rather than with the
+        // rest of the modes, since the dump leaves the terminal on the alt
+        // screen if that is where the app is.
+        if kitty {
+            controls.kitty_keyboard_reset.term_input_into(&mut buf);
+            keyboard.stack(false).replay_into(&mut buf);
+        }
 
         term::ControlCodes::cursor_position(1, 1).term_input_into(&mut buf);
         // With the attrs, charsets and origin mode all back to their
@@ -244,6 +266,18 @@ impl Term {
         controls.save_cursor.term_input_into(&mut buf);
         controls.clear_screen.term_input_into(&mut buf);
         self.state.dump_contents_into(&mut buf, dump_region);
+
+        if kitty {
+            if self.state.screen.alt_active() {
+                controls.kitty_keyboard_reset.term_input_into(&mut buf);
+                keyboard.stack(true).replay_into(&mut buf);
+            } else if !keyboard.stack(true).is_default() {
+                // Restoring these would take a trip into the alt screen and
+                // back. We skip it on the guess that the trip would make
+                // the terminal flicker, which nobody has tried.
+                warn!(self.logger, "not restoring the kitty keyboard flags of the alt screen");
+            }
+        }
 
         buf
     }

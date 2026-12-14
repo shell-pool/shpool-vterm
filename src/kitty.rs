@@ -18,6 +18,8 @@
 
 use smallvec::SmallVec;
 
+use crate::term::{AsTermInput, ControlCodes};
+
 /// The flag bits that the protocol defines.
 const FLAGS_MASK: u16 = 0b1_1111;
 
@@ -41,6 +43,25 @@ impl FlagStack {
     /// The flags in force. Zero means the legacy key encoding.
     pub fn current(&self) -> u8 {
         self.current
+    }
+
+    /// Whether this is the state that a screen starts out in.
+    pub fn is_default(&self) -> bool {
+        self.current == 0 && self.saved.is_empty()
+    }
+
+    /// Emit the codes that rebuild this stack on a screen whose flags were
+    /// just reset.
+    pub fn replay_into(&self, buf: &mut Vec<u8>) {
+        let mut flags = self.saved.iter().copied().chain(std::iter::once(self.current));
+        // The bottom entry sits below everything that was pushed, so it
+        // has to be set rather than pushed.
+        if let Some(bottom) = flags.next().filter(|bottom| *bottom != 0) {
+            ControlCodes::kitty_keyboard_set(bottom.into(), 1).term_input_into(buf);
+        }
+        for pushed in flags {
+            ControlCodes::kitty_keyboard_push(pushed.into()).term_input_into(buf);
+        }
     }
 
     /// `CSI > flags u`.
@@ -185,5 +206,46 @@ mod tests {
         keyboard.stack_mut(true).push(8);
         assert_eq!(keyboard.stack(false).current(), 1);
         assert_eq!(keyboard.stack(true).current(), 8);
+    }
+
+    fn replay(stack: &FlagStack) -> Vec<u8> {
+        let mut buf = vec![];
+        stack.replay_into(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn replay_of_a_default_stack_is_empty() {
+        let stack = FlagStack::default();
+        assert!(stack.is_default());
+        assert_eq!(replay(&stack), b"");
+    }
+
+    #[test]
+    fn replay_of_pushes() {
+        let mut stack = FlagStack::default();
+        stack.push(1);
+        stack.push(3);
+        assert!(!stack.is_default());
+        assert_eq!(replay(&stack), b"\x1b[>1u\x1b[>3u");
+    }
+
+    #[test]
+    fn replay_sets_the_bottom_entry() {
+        let mut stack = FlagStack::default();
+        stack.set(5, 1);
+        assert_eq!(replay(&stack), b"\x1b[=5;1u");
+        stack.push(1);
+        assert_eq!(replay(&stack), b"\x1b[=5;1u\x1b[>1u");
+    }
+
+    // A push of no flags still takes up a stack entry, so it has to be
+    // replayed, or a later pop would land on the wrong entry.
+    #[test]
+    fn replay_keeps_pushes_of_no_flags() {
+        let mut stack = FlagStack::default();
+        stack.push(1);
+        stack.push(0);
+        assert_eq!(replay(&stack), b"\x1b[>1u\x1b[>0u");
     }
 }

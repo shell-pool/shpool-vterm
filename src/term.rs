@@ -689,6 +689,7 @@ test_pub! {
         pub enable_application_keypad_mode: ControlCode,
         pub disable_application_keypad_mode: ControlCode,
         pub kitty_keyboard_query: ControlCode,
+        pub kitty_keyboard_reset: ControlCode,
         pub enable_report_focus: ControlCode,
         pub disable_report_focus: ControlCode,
         pub enable_paste_mode: ControlCode,
@@ -1333,6 +1334,15 @@ test_pub! {
                 intermediates: smallvec![b'?'],
                 action: 'u',
             },
+            // Resets the kitty keyboard protocol flags of the screen the
+            // terminal is on. Popping past the bottom of the stack resets
+            // them, so the count just has to be more than any terminal
+            // keeps, which is a guess rather than something we have checked.
+            kitty_keyboard_reset: ControlCode::CSI {
+                params: smallvec![smallvec![255]],
+                intermediates: smallvec![b'<'],
+                action: 'u',
+            },
             enable_report_focus: ControlCode::CSI {
                 params: smallvec![smallvec![1004]],
                 intermediates: smallvec![b'?'],
@@ -1934,6 +1944,18 @@ impl ControlCodes {
     /// `CSI = flags ; mode u`, which sets kitty keyboard protocol flags.
     pub fn kitty_keyboard_set(flags: u16, mode: u16) -> ControlCode {
         Self::csi(b"=", [flags, mode], 'u')
+    }
+
+    /// `CSI ? flags u`, which a terminal sends to report its kitty keyboard
+    /// protocol flags.
+    pub fn kitty_keyboard_report(flags: u16) -> ControlCode {
+        Self::csi(b"?", [flags], 'u')
+    }
+
+    /// `CSI ? Ps ; ... c`, which a terminal sends to report its primary
+    /// device attributes.
+    pub fn primary_device_attributes_report(attrs: &[u16]) -> ControlCode {
+        Self::csi(b"?", attrs.iter().copied(), 'c')
     }
 
     /// DECSMBV (`CSI Ps SP u`), which sets the margin bell volume.

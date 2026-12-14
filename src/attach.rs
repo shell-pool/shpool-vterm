@@ -377,7 +377,6 @@ impl Attacher {
             (Phase::Probing { kitty }, Reply::DeviceAttributes) => self.restore(term, kitty, step),
             (Phase::Verifying { want }, Reply::KittyFlags(got)) => {
                 if got != u16::from(want) {
-                    // TODO: replay the flags as part of the restore.
                     warn!(
                         term.logger,
                         "attach handshake: terminal has kitty flags {}, app asked for {}",
@@ -414,12 +413,12 @@ impl Attacher {
     /// what the terminal supports.
     fn restore(&mut self, term: &mut Term, kitty: bool, step: &mut AttachStep) {
         term.kitty_supported = kitty;
-        step.to_terminal.extend_from_slice(&term.contents(self.region.clone()));
+        step.to_terminal.extend_from_slice(&term.restore_buffer(self.region.clone(), kitty));
 
         let flags = term.state.kitty_flags();
         if kitty {
-            // Ask what the terminal ended up with, to check it against what
-            // the app asked for.
+            // Ask what the terminal ended up with, to check that the flags
+            // the restore replayed took.
             term::control_codes().kitty_keyboard_query.term_input_into(&mut step.to_terminal);
             self.phase = Phase::Verifying { want: flags };
             self.round_bytes = 0;
