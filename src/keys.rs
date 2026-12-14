@@ -66,10 +66,10 @@ impl Chord {
     }
 
     /// The byte that terminals send for this chord, outside of the kitty
-    /// keyboard protocol.
-    fn legacy_byte(&self) -> Result<u8, BindingError> {
+    /// keyboard protocol. None if there is no such byte that we know of.
+    pub(crate) fn legacy_byte(&self) -> Option<u8> {
         let key = self.key;
-        let byte = if self.mods.is_empty() {
+        if self.mods.is_empty() {
             is_key(key).then_some(key as u8)
         } else if self.mods == Mods::CTRL {
             match key {
@@ -85,8 +85,7 @@ impl Chord {
             }
         } else {
             None
-        };
-        byte.ok_or_else(|| BindingError::new(format!("unknown key code for chord: {self}")))
+        }
     }
 }
 
@@ -184,7 +183,7 @@ impl fmt::Display for BindingError {
 
 impl std::error::Error for BindingError {}
 
-/// What a [`KeyScanner`] made of a chunk of input.
+/// What a [`KeyScanner`](crate::KeyScanner) made of a chunk of input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Scanned<'a, A> {
@@ -196,44 +195,9 @@ pub struct Scanned<'a, A> {
     pub actions: Vec<(usize, A)>,
 }
 
-/// Scans the input that an attached terminal sends for key bindings.
-///
-/// Feed every chunk read from the terminal to [`KeyScanner::scan`], and
-/// write what it hands back to the pty in place of the chunk. The scanner
-/// takes the key bindings out of the input and reports the actions they
-/// are bound to. A binding that is only partway pressed is held back until
-/// the scanner can tell whether the rest of it follows.
-///
-/// So far, keys are only recognized in the encoding that terminals use
-/// outside of the kitty keyboard protocol.
-///
-/// # Example
-///
-/// ```
-/// use shpool_vterm::{Chord, Size, Term};
-///
-/// #[derive(Debug, Clone, PartialEq)]
-/// enum Action {
-///     Detach,
-/// }
-///
-/// let term = Term::new(100, Size { width: 80, height: 24 });
-/// let bindings = [(Chord::parse_sequence("Ctrl-Space Ctrl-q")?, Action::Detach)];
-/// let mut scanner = term.key_scanner(bindings)?;
-///
-/// // For every chunk read from the attached terminal. Here the user typed
-/// // a command, then pressed Ctrl-Space and Ctrl-q.
-/// let scanned = scanner.scan(b"ls\r\x00\x11");
-/// // Write this to the pty in place of the chunk.
-/// assert_eq!(&*scanned.to_pty, b"ls\r");
-/// assert_eq!(scanned.actions, [(3, Action::Detach)]);
-///
-/// // Once the terminal has gone away, whatever was held back can go to the
-/// // pty too.
-/// assert!(scanner.flush().is_empty());
-/// # Ok::<(), shpool_vterm::BindingError>(())
-/// ```
-pub struct KeyScanner<A> {
+/// The keybinding engine, which takes key bindings out of a stream of the
+/// bytes that keys send in the legacy encoding.
+pub(crate) struct BindingEngine<A> {
     /// The bindings, as a trie over the bytes that their chords send.
     edges: Edges,
     /// The action of the binding that ends at each node of the trie. A node
@@ -351,7 +315,7 @@ impl<A> BuildNode<A> {
     }
 }
 
-impl<A: Clone> KeyScanner<A> {
+impl<A: Clone> BindingEngine<A> {
     pub(crate) fn new(
         bindings: impl IntoIterator<Item = (Vec<Chord>, A)>,
     ) -> Result<Self, BindingError> {
@@ -371,7 +335,9 @@ impl<A: Clone> KeyScanner<A> {
 
             let mut node = ROOT;
             for chord in &chords {
-                let byte = chord.legacy_byte()?;
+                let byte = chord.legacy_byte().ok_or_else(|| {
+                    BindingError::new(format!("unknown key code for chord: {chord}"))
+                })?;
                 if nodes[node].action.is_some() {
                     return Err(conflict());
                 }
@@ -393,11 +359,11 @@ impl<A: Clone> KeyScanner<A> {
 
         let edges = Edges::new(&nodes)?;
         let actions = nodes.into_iter().map(|node| node.action).collect();
-        Ok(KeyScanner { edges, actions, node: ROOT, held: vec![] })
+        Ok(BindingEngine { edges, actions, node: ROOT, held: vec![] })
     }
 
-    /// Scan the next chunk of input from the terminal.
-    pub fn scan<'a>(&mut self, input: &'a [u8]) -> Scanned<'a, A> {
+    /// Scan the next chunk of input.
+    pub(crate) fn scan<'a>(&mut self, input: &'a [u8]) -> Scanned<'a, A> {
         let mut out = Output::new(input);
         let mut actions = vec![];
         // The input before this has either gone to the output or been
@@ -449,9 +415,8 @@ impl<A: Clone> KeyScanner<A> {
     }
 
     /// Hand over any input that is being held back for a key binding that
-    /// was only partway pressed, and forget about that binding. Call this
-    /// when no more input is coming.
-    pub fn flush(&mut self) -> Vec<u8> {
+    /// was only partway pressed, and forget about that binding.
+    pub(crate) fn flush(&mut self) -> Vec<u8> {
         self.node = ROOT;
         std::mem::take(&mut self.held)
     }
@@ -521,11 +486,11 @@ impl<'a> Output<'a> {
 mod tests {
     use super::*;
 
-    /// A scanner with one binding of `len` chords, which makes for a trie
+    /// An engine with one binding of `len` chords, which makes for a trie
     /// with a node more than that.
-    fn scanner_with_binding_of(len: usize) -> KeyScanner<()> {
+    fn engine_with_binding_of(len: usize) -> BindingEngine<()> {
         let chords = vec![Chord::new('a', Mods::empty()); len];
-        KeyScanner::new([(chords, ())]).expect("binding to be valid")
+        BindingEngine::new([(chords, ())]).expect("binding to be valid")
     }
 
     fn id_bits(edges: &Edges) -> u32 {
@@ -540,17 +505,17 @@ mod tests {
     fn node_ids_use_the_narrowest_type_that_fits() {
         let cases = [(1, 8), (255, 8), (256, 16), (65535, 16), (65536, 32)];
         for (len, want_bits) in cases {
-            let mut scanner = scanner_with_binding_of(len);
-            assert_eq!(id_bits(&scanner.edges), want_bits, "binding of {len} chords");
+            let mut engine = engine_with_binding_of(len);
+            assert_eq!(id_bits(&engine.edges), want_bits, "binding of {len} chords");
 
             let mut input = vec![b'a'; len];
-            let scanned = scanner.scan(&input);
+            let scanned = engine.scan(&input);
             assert!(scanned.to_pty.is_empty());
             assert_eq!(scanned.actions, [(0, ())]);
 
             // All but the last chord, then a key that is not part of it.
             input[len - 1] = b'b';
-            let scanned = scanner.scan(&input);
+            let scanned = engine.scan(&input);
             assert_eq!(&*scanned.to_pty, input.as_slice());
             assert!(scanned.actions.is_empty());
         }

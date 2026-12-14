@@ -413,6 +413,7 @@ impl Attacher {
     /// what the terminal supports.
     fn restore(&mut self, term: &mut Term, kitty: bool, step: &mut AttachStep) {
         term.kitty_supported = kitty;
+        term.publish_kitty();
         step.to_terminal.extend_from_slice(&term.restore_buffer(self.region.clone(), kitty));
 
         let flags = term.state.kitty_flags();

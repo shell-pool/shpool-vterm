@@ -38,6 +38,7 @@ mod altscreen;
 mod attach;
 mod cell;
 mod charset;
+mod key_scanner;
 mod keys;
 mod kitty;
 mod line;
@@ -45,7 +46,8 @@ mod screen;
 mod scrollback;
 
 pub use attach::{AttachStep, Attacher};
-pub use keys::{BindingError, Chord, KeyScanner, Mods, Scanned};
+pub use key_scanner::KeyScanner;
+pub use keys::{BindingError, Chord, Mods, Scanned};
 
 #[cfg(not(feature = "unstable-internal-test"))]
 mod term;
@@ -84,6 +86,9 @@ pub struct Term {
     /// Whether the attached terminal acked the kitty keyboard protocol
     /// during its attach handshake.
     kitty_supported: bool,
+    /// A copy of the kitty keyboard state for key scanners to read from
+    /// the thread that handles the terminal's input.
+    kitty_shared: kitty::SharedState,
 }
 
 impl Term {
@@ -102,6 +107,7 @@ impl Term {
             logger: log::Context::None,
             attach_id: 0,
             kitty_supported: false,
+            kitty_shared: kitty::SharedState::default(),
         }
     }
 
@@ -116,7 +122,13 @@ impl Term {
         self.attach_id = attacher.id();
         // Nothing is known about the new terminal until it answers.
         self.kitty_supported = false;
+        self.publish_kitty();
         attacher
+    }
+
+    /// Bring the kitty keyboard state that key scanners read up to date.
+    pub(crate) fn publish_kitty(&self) {
+        self.kitty_shared.publish(self.kitty_supported, self.state.kitty_flags());
     }
 
     /// Make a scanner for the input that an attached terminal sends, which
@@ -134,7 +146,7 @@ impl Term {
         &self,
         bindings: impl IntoIterator<Item = (Vec<Chord>, A)>,
     ) -> Result<KeyScanner<A>, BindingError> {
-        KeyScanner::new(bindings)
+        KeyScanner::new(bindings, self.kitty_shared.clone())
     }
 
     /// Attach a tag to this term to help uniquely identify it
@@ -183,6 +195,7 @@ impl Term {
     /// a pty running a shell.
     pub fn process(&mut self, buf: &[u8]) {
         self.parser.advance(&mut self.state, buf);
+        self.publish_kitty();
     }
 
     /// Get the current contents of the terminal encoded via terminal

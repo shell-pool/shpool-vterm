@@ -10,7 +10,7 @@ An in-memory terminal to support session restore in shpool.
 '''
 license = "Apache-2.0 AND MIT"
 keywords = ["terminal", "tty", "shpool", "tmux", "shell"]
-rust-version = "1.74"
+rust-version = "1.85"
 
 [dependencies]
 itoa = "1" # fast int -> string conversion
@@ -30,4 +30,6 @@ unstable-internal-test = []
 
 [dev-dependencies]
 arbitrary = { version = "1", features = ["derive"] }
+# 1.12 and up need a newer Rust than our MSRV.
+proptest = { version = "~1.11", default-features = false, features = ["std"] } # property tests
 shpool-vterm = { path = ".", features = ["unstable-internal-test"] }

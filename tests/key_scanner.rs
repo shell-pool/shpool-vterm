@@ -15,9 +15,17 @@
 //! Tests for the `KeyScanner` that takes key bindings out of the input an
 //! attached terminal sends, and for parsing the bindings it takes.
 
+#[macro_use]
+#[path = "support/input.rs"]
+mod input;
+
 use std::borrow::Cow;
 
-use shpool_vterm::{BindingError, Chord, KeyScanner, Mods, Size, Term};
+use proptest::prelude::*;
+use shpool_vterm::{
+    term::{control_codes, ControlCodes},
+    BindingError, Chord, ContentRegion, KeyScanner, Mods, Size, Term,
+};
 
 // The bytes that terminals send for these chords outside of the kitty
 // keyboard protocol.
@@ -52,16 +60,77 @@ fn ctrl(key: char) -> Chord {
     Chord::new(key, Mods::CTRL)
 }
 
-fn try_scanner(bindings: &[(&str, Action)]) -> Result<KeyScanner<Action>, BindingError> {
+fn try_scanner_for(
+    term: &Term,
+    bindings: &[(&str, Action)],
+) -> Result<KeyScanner<Action>, BindingError> {
     let mut parsed = vec![];
     for (src, action) in bindings {
         parsed.push((Chord::parse_sequence(src)?, *action));
     }
-    new_term().key_scanner(parsed)
+    term.key_scanner(parsed)
+}
+
+fn try_scanner(bindings: &[(&str, Action)]) -> Result<KeyScanner<Action>, BindingError> {
+    try_scanner_for(&new_term(), bindings)
 }
 
 fn scanner(bindings: &[(&str, Action)]) -> KeyScanner<Action> {
     try_scanner(bindings).expect("bindings to be valid")
+}
+
+/// The kitty keyboard protocol flag that has keys which are ambiguous in
+/// the legacy encoding sent as escape codes.
+const DISAMBIGUATE: u16 = 1;
+
+/// What the kitty keyboard protocol sends as the modifiers of a key with
+/// Ctrl held down, which is one more than the Ctrl bit.
+const KITTY_CTRL: u16 = 5;
+
+/// Have a terminal that supports the kitty keyboard protocol attach to
+/// `term`.
+fn attach_kitty_terminal(term: &mut Term) {
+    let mut attacher = term.attacher(ContentRegion::Screen);
+    attacher.start(term);
+    let step = attacher.step(
+        term,
+        &input![
+            ControlCodes::kitty_keyboard_report(0),
+            ControlCodes::primary_device_attributes_report(&[62, 22])
+        ],
+    );
+    assert!(step.awaiting_reply);
+    let flags = term.kitty_keyboard_flags();
+    let step = attacher.step(term, &input![ControlCodes::kitty_keyboard_report(flags.into())]);
+    assert!(!step.awaiting_reply);
+    assert!(term.kitty_keyboard_supported());
+}
+
+/// A term with a terminal that supports the kitty keyboard protocol
+/// attached, and an app that has asked for `flags`.
+fn kitty_term(flags: u16) -> Term {
+    let mut term = new_term();
+    attach_kitty_terminal(&mut term);
+    if flags != 0 {
+        term.process(&input![ControlCodes::kitty_keyboard_push(flags)]);
+    }
+    term
+}
+
+/// A scanner for `term` with shpool's default binding.
+fn detach_scanner(term: &Term) -> KeyScanner<Action> {
+    try_scanner_for(term, &[("Ctrl-Space Ctrl-q", Action::Detach)]).expect("binding to be valid")
+}
+
+/// `key` pressed with Ctrl held down, as the kitty keyboard protocol sends
+/// it.
+fn kitty_ctrl(key: u8) -> Vec<u8> {
+    input![ControlCodes::kitty_keyboard_key(key.into(), Some(KITTY_CTRL))]
+}
+
+/// Ctrl-Space and then Ctrl-q, as the kitty keyboard protocol sends them.
+fn kitty_detach() -> Vec<u8> {
+    [kitty_ctrl(b' '), kitty_ctrl(b'q')].concat()
 }
 
 /// What came of scanning some chunks of input.
@@ -424,4 +493,307 @@ fn scanner_with_no_bindings() {
 fn scanner_can_move_to_another_thread() {
     fn assert_send<T: Send>(_: &T) {}
     assert_send(&scanner(&[("Ctrl-Space Ctrl-q", Action::Detach)]));
+}
+
+// Without an attach handshake, there is no telling whether the terminal
+// speaks the kitty keyboard protocol.
+#[test]
+fn kitty_keys_are_left_alone_without_terminal_support() {
+    let mut term = new_term();
+    term.process(&input![ControlCodes::kitty_keyboard_push(DISAMBIGUATE)]);
+    let mut scanner = detach_scanner(&term);
+    let input = kitty_detach();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+}
+
+#[test]
+fn kitty_binding_is_taken_out_of_the_input() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let input = [b"ls".as_slice(), &kitty_detach(), b"x"].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"lsx", &[(2, Action::Detach)], b""));
+}
+
+// The terminal hears of the app's flags after we do, so around a change of
+// flags the keys can show up in either encoding.
+#[test]
+fn kitty_binding_is_recognized_without_the_app_asking_for_it() {
+    let mut scanner = detach_scanner(&kitty_term(0));
+    assert_eq!(
+        scan_chunks(&mut scanner, &[&kitty_detach()]),
+        outcome(b"", &[(0, Action::Detach)], b"")
+    );
+}
+
+#[test]
+fn legacy_binding_is_recognized_in_kitty_mode() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    assert_eq!(
+        scan_chunks(&mut scanner, &[&[CTRL_SPACE, CTRL_Q]]),
+        outcome(b"", &[(0, Action::Detach)], b"")
+    );
+}
+
+#[test]
+fn binding_with_a_chord_in_each_encoding() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let input = [kitty_ctrl(b' '), vec![CTRL_Q]].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
+
+    let input = [vec![CTRL_SPACE], kitty_ctrl(b'q')].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
+}
+
+#[test]
+fn kitty_binding_split_between_its_keys() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    assert_eq!(
+        scan_chunks(&mut scanner, &[b"ls", &kitty_ctrl(b' '), &kitty_ctrl(b'q'), b"x"]),
+        outcome(b"lsx", &[(2, Action::Detach)], b"")
+    );
+}
+
+#[test]
+fn kitty_binding_split_at_every_byte() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let input = [b"ls".as_slice(), &kitty_detach(), b"x"].concat();
+    let chunks: Vec<&[u8]> = input.chunks(1).collect();
+    assert_eq!(scan_chunks(&mut scanner, &chunks), outcome(b"lsx", &[(2, Action::Detach)], b""));
+}
+
+#[test]
+fn kitty_key_that_has_not_all_arrived_is_held_back() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let key = kitty_ctrl(b' ');
+    let (start, end) = key.split_at(3);
+
+    let first_chunk = [b"ls", start].concat();
+    let scanned = scanner.scan(&first_chunk);
+    assert_eq!(&*scanned.to_pty, b"ls");
+    let scanned = scanner.scan(end);
+    assert!(scanned.to_pty.is_empty());
+    assert!(scanned.actions.is_empty());
+    // The key is whole now, and is held back as the start of the binding.
+    assert_eq!(scanner.flush(), key);
+}
+
+#[test]
+fn partway_pressed_kitty_binding_is_left_in() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let input = [kitty_ctrl(b' '), kitty_ctrl(b'x'), kitty_ctrl(b'q')].concat();
+    let chunks: Vec<&[u8]> = input.chunks(1).collect();
+    assert_eq!(scan_chunks(&mut scanner, &chunks), outcome(&input, &[], b""));
+}
+
+// An up arrow is an escape code too, and looks like the start of a kitty
+// key until its last byte.
+#[test]
+fn split_escape_code_that_is_not_a_kitty_key_goes_through() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let up_arrow = b"\x1b[A";
+
+    let scanned = scanner.scan(&up_arrow[..2]);
+    assert!(scanned.to_pty.is_empty());
+    let scanned = scanner.scan(&up_arrow[2..]);
+    assert_owned(&scanned.to_pty, up_arrow);
+    assert!(scanner.flush().is_empty());
+}
+
+// Without the app asking for a mode that sends Esc as an escape code, a
+// lone ESC byte is the Esc key, which should not have to wait.
+#[test]
+fn escape_is_not_held_back_unless_the_app_asked_for_kitty_keys() {
+    let escape = b"\x1b";
+
+    let mut scanner = detach_scanner(&kitty_term(0));
+    assert_borrowed(&scanner.scan(escape).to_pty, escape);
+    assert!(scanner.flush().is_empty());
+
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    assert!(scanner.scan(escape).to_pty.is_empty());
+    assert_eq!(scanner.flush(), escape);
+}
+
+#[test]
+fn caps_lock_and_num_lock_do_not_change_the_chord() {
+    let caps_lock = 64;
+    let num_lock = 128;
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let input = input![
+        ControlCodes::kitty_keyboard_key(b' '.into(), Some(KITTY_CTRL + caps_lock)),
+        ControlCodes::kitty_keyboard_key(b'q'.into(), Some(KITTY_CTRL + caps_lock + num_lock))
+    ];
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
+}
+
+#[test]
+fn other_modifiers_make_for_a_different_chord() {
+    let shift = 1;
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE));
+    let input = [
+        input![ControlCodes::kitty_keyboard_key(b' '.into(), Some(KITTY_CTRL + shift))],
+        kitty_ctrl(b'q'),
+    ]
+    .concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+}
+
+#[test]
+fn kitty_key_without_modifiers() {
+    let term = kitty_term(DISAMBIGUATE);
+    let mut scanner = try_scanner_for(&term, &[("a b", Action::NoOp)]).expect("a valid binding");
+    let input = input![
+        ControlCodes::kitty_keyboard_key(b'a'.into(), None),
+        ControlCodes::kitty_keyboard_key(b'b'.into(), Some(1))
+    ];
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::NoOp)], b""));
+}
+
+// Outside of the kitty keyboard protocol, Ctrl-[ sends the same byte that
+// escape codes start with.
+#[test]
+fn binding_that_starts_with_ctrl_left_bracket() {
+    let term = kitty_term(0);
+    let mut scanner = try_scanner_for(&term, &[("Ctrl-[ a", Action::NoOp)]).expect("a binding");
+
+    assert_eq!(scan_chunks(&mut scanner, &[b"\x1ba"]), outcome(b"", &[(0, Action::NoOp)], b""));
+    let input = [kitty_ctrl(b'['), b"a".to_vec()].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::NoOp)], b""));
+
+    // An up arrow, and the kitty key for Ctrl-Space.
+    for input in [b"\x1b[A".to_vec(), kitty_ctrl(b' ')] {
+        assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+    }
+}
+
+// The scanner follows the term that it was made from.
+#[test]
+fn scanner_follows_changes_to_the_term() {
+    let mut term = new_term();
+    let mut scanner = detach_scanner(&term);
+    let input = kitty_detach();
+    let escape = b"\x1b";
+
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+
+    attach_kitty_terminal(&mut term);
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
+    assert_eq!(scan_chunks(&mut scanner, &[escape]), outcome(escape, &[], b""));
+
+    term.process(&input![ControlCodes::kitty_keyboard_push(DISAMBIGUATE)]);
+    assert_eq!(scan_chunks(&mut scanner, &[escape]), outcome(b"", &[], escape));
+
+    // The alt screen has flags of its own, and a reset clears them all.
+    term.process(&input![control_codes().enable_alt_screen]);
+    assert_eq!(scan_chunks(&mut scanner, &[escape]), outcome(escape, &[], b""));
+    term.process(&input![control_codes().disable_alt_screen]);
+    assert_eq!(scan_chunks(&mut scanner, &[escape]), outcome(b"", &[], escape));
+    term.process(&input![control_codes().hard_reset]);
+    assert_eq!(scan_chunks(&mut scanner, &[escape]), outcome(escape, &[], b""));
+
+    // A new terminal has yet to say what it supports.
+    let _attacher = term.attacher(ContentRegion::Screen);
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+}
+
+/// The bindings that the slicing properties scan for, which between them
+/// have keys that are control bytes, plain text and the ESC byte.
+fn slicing_scanner(term: &Term) -> KeyScanner<Action> {
+    let bindings =
+        [("Ctrl-Space Ctrl-q", Action::Detach), ("a b", Action::NoOp), ("Ctrl-[ x", Action::NoOp)];
+    try_scanner_for(term, &bindings).expect("bindings to be valid")
+}
+
+/// Keys and runs of text to make streams of input out of. No kitty key can
+/// come about from putting two of them next to each other.
+fn stream_parts() -> Vec<Vec<u8>> {
+    let escape_key = input![ControlCodes::kitty_keyboard_key(0x1b, None)];
+    let up_arrow = b"\x1b[A".to_vec();
+    let alt_a = b"\x1ba".to_vec();
+    vec![
+        vec![CTRL_SPACE],
+        vec![CTRL_Q],
+        kitty_ctrl(b' '),
+        kitty_ctrl(b'q'),
+        kitty_ctrl(b'['),
+        kitty_ctrl(b'x'),
+        escape_key,
+        up_arrow,
+        alt_a,
+        b"a".to_vec(),
+        b"b".to_vec(),
+        b"x".to_vec(),
+        b"ls".to_vec(),
+    ]
+}
+
+/// A stream of input with keys in it, along with stray bytes that make for
+/// keys and escape codes that are cut short or run together.
+fn stream() -> impl Strategy<Value = Vec<u8>> {
+    let stray_bytes =
+        prop::collection::vec(prop::sample::select(b"\x1b[;:u0123459\x00\x11abx".to_vec()), 1..4);
+    let any_byte = any::<u8>().prop_map(|byte| vec![byte]);
+    let part = prop_oneof![
+        3 => prop::sample::select(stream_parts()),
+        1 => stray_bytes,
+        1 => any_byte,
+    ];
+    prop::collection::vec(part, 0..12).prop_map(|parts| parts.concat())
+}
+
+/// Places to cut something up at.
+fn cuts() -> impl Strategy<Value = Vec<prop::sample::Index>> {
+    prop::collection::vec(any::<prop::sample::Index>(), 0..8)
+}
+
+/// Cut `items` into runs at `cuts`, each of which picks a place in it. Runs
+/// can come out empty.
+fn slice_at<'a, T>(items: &'a [T], cuts: &[prop::sample::Index]) -> Vec<&'a [T]> {
+    let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(items.len() + 1)).collect();
+    cuts.sort_unstable();
+
+    let mut runs = vec![];
+    let mut start = 0;
+    for cut in cuts {
+        runs.push(&items[start..cut]);
+        start = cut;
+    }
+    runs.push(&items[start..]);
+    runs
+}
+
+/// Check that scanning `chunks` comes to the same thing as scanning them
+/// all as a single chunk.
+fn assert_slicing_does_not_matter(term: &Term, chunks: &[&[u8]]) -> Result<(), TestCaseError> {
+    let whole = scan_chunks(&mut slicing_scanner(term), &[&chunks.concat()]);
+    let sliced = scan_chunks(&mut slicing_scanner(term), chunks);
+    prop_assert_eq!(sliced, whole);
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn slicing_does_not_matter_without_kitty_support(stream in stream(), cuts in cuts()) {
+        assert_slicing_does_not_matter(&new_term(), &slice_at(&stream, &cuts))?;
+    }
+
+    #[test]
+    fn slicing_does_not_matter_when_the_app_asked_for_kitty_keys(
+        stream in stream(),
+        cuts in cuts(),
+    ) {
+        assert_slicing_does_not_matter(&kitty_term(DISAMBIGUATE), &slice_at(&stream, &cuts))?;
+    }
+
+    // Until the app asks for kitty keys, the rest of a kitty key that got
+    // cut in two is not waited for, so that the Esc key never gets held
+    // up. Where the input gets cut between keys still must not matter.
+    #[test]
+    fn slicing_between_keys_does_not_matter_before_the_app_asks_for_kitty_keys(
+        parts in prop::collection::vec(prop::sample::select(stream_parts()), 0..12),
+        cuts in cuts(),
+    ) {
+        let chunks: Vec<Vec<u8>> = slice_at(&parts, &cuts).iter().map(|run| run.concat()).collect();
+        let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        assert_slicing_does_not_matter(&kitty_term(0), &chunks)?;
+    }
 }

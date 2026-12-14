@@ -1952,6 +1952,13 @@ impl ControlCodes {
         Self::csi(b"?", [flags], 'u')
     }
 
+    /// `CSI code ; modifiers u`, which a terminal sends for a key press
+    /// under the kitty keyboard protocol. The modifiers are one more than
+    /// their bits, and get left out if they are None.
+    pub fn kitty_keyboard_key(code: u16, modifiers: Option<u16>) -> ControlCode {
+        Self::csi(b"", std::iter::once(code).chain(modifiers), 'u')
+    }
+
     /// `CSI ? Ps ; ... c`, which a terminal sends to report its primary
     /// device attributes.
     pub fn primary_device_attributes_report(attrs: &[u16]) -> ControlCode {

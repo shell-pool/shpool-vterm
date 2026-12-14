@@ -16,12 +16,27 @@
 //!
 //! [kitty keyboard protocol]: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
 
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
+
 use smallvec::SmallVec;
 
-use crate::term::{AsTermInput, ControlCodes};
+use crate::{
+    keys::{Chord, Mods},
+    term::{AsTermInput, ControlCodes},
+};
 
 /// The flag bits that the protocol defines.
 const FLAGS_MASK: u16 = 0b1_1111;
+
+/// The flag that has keys which are ambiguous in the legacy encoding, like
+/// Esc and Ctrl-i, sent as escape codes.
+const DISAMBIGUATE: u8 = 1 << 0;
+
+/// The flag that has every key sent as an escape code.
+const REPORT_ALL_KEYS: u8 = 1 << 3;
 
 /// The most saved entries a stack holds, so an app cannot grow it without
 /// bound. A push past this evicts the oldest entry, as the protocol asks.
@@ -29,6 +44,116 @@ const MAX_STACK_DEPTH: usize = 16;
 
 fn mask(flags: u16) -> u8 {
     (flags & FLAGS_MASK) as u8
+}
+
+/// Set in a shared state byte if the attached terminal supports the
+/// protocol. The bits below it hold the flags.
+const SUPPORTED: u8 = 1 << 7;
+
+/// The keyboard state that the thread reading a terminal's input needs,
+/// kept up to date by the thread that owns the `Term`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedState(Arc<AtomicU8>);
+
+impl SharedState {
+    /// Record whether the attached terminal supports the protocol, and
+    /// the flags in force on the active screen.
+    pub fn publish(&self, supported: bool, flags: u8) {
+        let supported = if supported { SUPPORTED } else { 0 };
+        self.0.store(supported | (flags & !SUPPORTED), Ordering::Relaxed);
+    }
+
+    pub fn load(&self) -> Snapshot {
+        Snapshot(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// The keyboard state at the time it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Snapshot(u8);
+
+impl Snapshot {
+    /// Whether the attached terminal supports the protocol, so it could be
+    /// sending keys in its encoding.
+    pub fn supported(self) -> bool {
+        self.0 & SUPPORTED != 0
+    }
+
+    /// Whether the app has asked for a mode where a lone ESC byte is never
+    /// a key press, since the Esc key gets sent as an escape code.
+    pub fn escape_starts_a_sequence(self) -> bool {
+        self.supported() && self.0 & (DISAMBIGUATE | REPORT_ALL_KEYS) != 0
+    }
+}
+
+pub(crate) const ESC: u8 = 0x1b;
+
+/// The longest escape code that gets looked at as a key.
+const MAX_KEY_LEN: usize = 64;
+
+/// The caps lock and num lock bits of a key's modifiers, which do not make
+/// for a different chord.
+const LOCK_MODS: u8 = 1 << 6 | 1 << 7;
+
+/// What `read_key` made of some input from the terminal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    /// A key that takes up the first `len` bytes. `chord` is None if it is
+    /// not the press of a chord that we can make sense of.
+    Complete {
+        len: usize,
+        chord: Option<Chord>,
+    },
+    /// The input ran out before the key did.
+    Incomplete,
+    NotAKey,
+}
+
+/// Read a `CSI ... u` key in the protocol's encoding from the start of
+/// `buf`, which starts with ESC.
+pub(crate) fn read_key(buf: &[u8]) -> Key {
+    match buf.get(1) {
+        None => return Key::Incomplete,
+        Some(b'[') => {}
+        Some(_) => return Key::NotAKey,
+    }
+    for (i, byte) in buf.iter().enumerate().take(MAX_KEY_LEN).skip(2) {
+        match byte {
+            b'0'..=b'9' | b';' | b':' => {}
+            b'u' => return Key::Complete { len: i + 1, chord: key_chord(&buf[2..i]) },
+            _ => return Key::NotAKey,
+        }
+    }
+    if buf.len() < MAX_KEY_LEN {
+        Key::Incomplete
+    } else {
+        Key::NotAKey
+    }
+}
+
+/// The chord that a key with these params is a press of.
+fn key_chord(params: &[u8]) -> Option<Chord> {
+    // Only `code` and `code ; modifiers` are handled so far. The alternate
+    // keys, event types and text of the other forms all bring a `:` or a
+    // third param with them.
+    let mut params = params.split(|byte| *byte == b';');
+    let code = parse_number(params.next()?)?;
+    let mods = match params.next() {
+        Some(mods) => parse_number(mods)?,
+        None => 1,
+    };
+    if params.next().is_some() {
+        return None;
+    }
+
+    // The modifiers are sent with one added to them.
+    let mods = u8::try_from(mods.checked_sub(1)?).ok()?;
+    let mods = Mods::from_bits(mods & !LOCK_MODS)?;
+    Some(Chord::new(char::from_u32(code)?, mods))
+}
+
+fn parse_number(digits: &[u8]) -> Option<u32> {
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// The keyboard flags of one screen: the flags in force, plus the flags
@@ -247,5 +372,99 @@ mod tests {
         stack.push(1);
         stack.push(0);
         assert_eq!(replay(&stack), b"\x1b[>1u\x1b[>0u");
+    }
+
+    fn complete(len: usize, chord: Option<Chord>) -> Key {
+        Key::Complete { len, chord }
+    }
+
+    fn chord(key: char) -> Option<Chord> {
+        Some(Chord::new(key, Mods::empty()))
+    }
+
+    fn ctrl(key: char) -> Option<Chord> {
+        Some(Chord::new(key, Mods::CTRL))
+    }
+
+    #[test]
+    fn reads_keys() {
+        let cases: [(&[u8], Key); 11] = [
+            (b"\x1b[32;5u", complete(7, ctrl(' '))),
+            (b"\x1b[113;5u", complete(8, ctrl('q'))),
+            (b"\x1b[49;5u", complete(7, ctrl('1'))),
+            // The modifiers can be left out.
+            (b"\x1b[97u", complete(5, chord('a'))),
+            (b"\x1b[97;1u", complete(7, chord('a'))),
+            // The Esc key.
+            (b"\x1b[27u", complete(5, chord('\x1b'))),
+            // Only the key itself gets read.
+            (b"\x1b[32;5uls", complete(7, ctrl(' '))),
+            // Caps lock and num lock do not change which chord it is.
+            (b"\x1b[32;69u", complete(8, ctrl(' '))),
+            (b"\x1b[32;133u", complete(9, ctrl(' '))),
+            (b"\x1b[32;197u", complete(9, ctrl(' '))),
+            // Shift is not a modifier that chords can have yet.
+            (b"\x1b[32;6u", complete(7, None)),
+        ];
+        for (buf, want) in cases {
+            assert_eq!(read_key(buf), want, "reading {:?}", String::from_utf8_lossy(buf));
+        }
+    }
+
+    #[test]
+    fn keys_in_other_forms_are_not_chords() {
+        let cases: [&[u8]; 7] = [
+            b"\x1b[u",
+            b"\x1b[;5u",
+            b"\x1b[32;0u",
+            // A release of Ctrl-Space, then Ctrl-Space with text and with
+            // an alternate key.
+            b"\x1b[32;5:3u",
+            b"\x1b[32;5;97u",
+            b"\x1b[32:64;5u",
+            b"\x1b[99999999999;5u",
+        ];
+        for buf in cases {
+            assert_eq!(read_key(buf), complete(buf.len(), None), "reading {buf:?}");
+        }
+    }
+
+    #[test]
+    fn keys_that_have_not_all_arrived() {
+        let key = b"\x1b[32;5u";
+        for len in 1..key.len() {
+            assert_eq!(read_key(&key[..len]), Key::Incomplete, "first {len} bytes");
+        }
+    }
+
+    #[test]
+    fn other_escape_codes_are_not_keys() {
+        let cases: [&[u8]; 8] = [
+            // Alt-a, an Esc followed by another, and F1.
+            b"\x1ba",
+            b"\x1b\x1b",
+            b"\x1bOP",
+            // An up arrow, with and without Ctrl held down.
+            b"\x1b[A",
+            b"\x1b[1;5A",
+            // The start of a paste, a mouse click and a flags report.
+            b"\x1b[200~",
+            b"\x1b[<0;1;1M",
+            b"\x1b[?1u",
+        ];
+        for buf in cases {
+            assert_eq!(read_key(buf), Key::NotAKey, "reading {buf:?}");
+        }
+    }
+
+    #[test]
+    fn overlong_escape_code_is_not_a_key() {
+        let mut buf = b"\x1b[".to_vec();
+        buf.resize(MAX_KEY_LEN - 1, b'1');
+        assert_eq!(read_key(&buf), Key::Incomplete);
+        buf.push(b'1');
+        assert_eq!(read_key(&buf), Key::NotAKey);
+        buf.push(b'u');
+        assert_eq!(read_key(&buf), Key::NotAKey);
     }
 }
