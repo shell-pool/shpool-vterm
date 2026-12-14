@@ -26,11 +26,26 @@ use smallvec::SmallVec;
 
 use crate::{
     keys::{BindingEngine, BindingError, Chord, Scanned},
-    kitty::{self, Key, ESC},
+    kitty::{self, Key, KeyEvent, ESC},
 };
 
 /// The bytes of a kitty key, as the terminal sent it.
 type RawKey = SmallVec<[u8; 16]>;
+
+/// A kitty key that is waiting on the bytes that the engine is holding
+/// back.
+struct Rider {
+    /// How many of the bytes that the engine is holding back come before
+    /// the key.
+    at: usize,
+    /// The code of the key.
+    code: u32,
+    raw: RawKey,
+    /// Whether this is a press, which the engine got a byte in the legacy
+    /// encoding for, at `at`. Otherwise it is a release, which the engine
+    /// did not hear of.
+    press: bool,
+}
 
 /// Scans the input that an attached terminal sends for key bindings.
 ///
@@ -45,8 +60,9 @@ type RawKey = SmallVec<[u8; 16]>;
 ///
 /// Keys are recognized in the encoding that terminals have always used.
 /// Once an attach handshake has found that the terminal supports the kitty
-/// keyboard protocol, they are recognized in its `CSI code ; modifiers u`
-/// form as well.
+/// keyboard protocol, they are recognized in its encoding as well. Keys
+/// coming back up do not get in the way of a binding, and the release of a
+/// key gets taken out along with a press that was part of a binding.
 ///
 /// # Example
 ///
@@ -83,9 +99,12 @@ pub struct KeyScanner<A> {
     kitty: kitty::SharedState,
     /// How many bytes the engine is holding back.
     engine_held: usize,
-    /// The kitty keys that got swapped for a byte that the engine is
-    /// holding back, with how far into the held back bytes each is.
-    swapped: VecDeque<(usize, RawKey)>,
+    /// The kitty keys that are waiting on the bytes that the engine is
+    /// holding back, in the order that they came in.
+    riders: VecDeque<Rider>,
+    /// The codes of the kitty keys whose press got taken out as part of a
+    /// binding, and whose release has yet to come.
+    unreleased: SmallVec<[u32; 4]>,
     /// The start of a kitty key that had not all arrived.
     partial_key: Vec<u8>,
 }
@@ -110,7 +129,8 @@ impl<A: Clone> KeyScanner<A> {
             engine: BindingEngine::new(bindings)?,
             kitty,
             engine_held: 0,
-            swapped: VecDeque::new(),
+            riders: VecDeque::new(),
+            unreleased: SmallVec::new(),
             partial_key: vec![],
         })
     }
@@ -123,7 +143,7 @@ impl<A: Clone> KeyScanner<A> {
         // decide whether to wait for the rest of a key, which would hold up
         // the Esc key in the modes where it is sent as a lone ESC byte.
         let wait = kitty.escape_starts_a_sequence();
-        let nothing_pending = self.swapped.is_empty() && self.partial_key.is_empty();
+        let nothing_pending = self.riders.is_empty() && self.partial_key.is_empty();
         if nothing_pending && !(kitty.supported() && has_kitty_key(input, wait)) {
             return self.scan_legacy(input);
         }
@@ -136,23 +156,29 @@ impl<A: Clone> KeyScanner<A> {
         while pos < buf.len() {
             if kitty.supported() && buf[pos] == ESC {
                 match kitty::read_key(&buf[pos..]) {
-                    Key::Complete { len, chord } => {
+                    Key::Complete { len, event } => {
                         let raw = &buf[pos..pos + len];
                         pos += len;
-                        match chord.and_then(|chord| chord.legacy_byte()) {
-                            Some(byte) => {
-                                let at = self.engine_held + for_engine.len();
-                                self.swapped.push_back((at, RawKey::from_slice(raw)));
-                                for_engine.push(byte);
+                        let at = self.engine_held + for_engine.len();
+                        let rider = |code, press| Rider { at, code, raw: raw.into(), press };
+                        match event {
+                            // The engine does not hear of a release, which
+                            // stays where it is among the keys around it.
+                            Some(KeyEvent { code, release: true, .. }) => {
+                                self.riders.push_back(rider(code, false));
                             }
-                            // No binding has this key in it, so it ends
-                            // any binding that was partway pressed.
-                            None => {
-                                self.feed_engine(&for_engine, &mut out);
-                                for_engine.clear();
-                                self.flush_engine(&mut out);
-                                out.to_pty.extend_from_slice(raw);
+                            Some(KeyEvent { code, chord, .. }) => {
+                                match chord.and_then(|chord| chord.legacy_byte()) {
+                                    Some(byte) => {
+                                        self.riders.push_back(rider(code, true));
+                                        for_engine.push(byte);
+                                    }
+                                    None => {
+                                        self.pass_key(raw, Some(code), &mut for_engine, &mut out)
+                                    }
+                                }
                             }
+                            None => self.pass_key(raw, None, &mut for_engine, &mut out),
                         }
                         continue;
                     }
@@ -191,12 +217,28 @@ impl<A: Clone> KeyScanner<A> {
         Scanned { to_pty: scanned.to_pty, actions }
     }
 
-    /// Give the engine bytes in the legacy encoding, some of which stand in
-    /// for the kitty keys at the end of `swapped`.
-    fn feed_engine(&mut self, bytes: &[u8], out: &mut Released<A>) {
-        if bytes.is_empty() {
-            return;
+    /// Pass on a kitty key that no binding has in it, which ends any
+    /// binding that was partway pressed. `pressed` is the code of the key
+    /// if it is one going down.
+    fn pass_key(
+        &mut self,
+        raw: &[u8],
+        pressed: Option<u32>,
+        for_engine: &mut Vec<u8>,
+        out: &mut Released<A>,
+    ) {
+        self.feed_engine(for_engine, out);
+        for_engine.clear();
+        self.flush_engine(out);
+        if let Some(code) = pressed {
+            self.pass_press(code);
         }
+        out.to_pty.extend_from_slice(raw);
+    }
+
+    /// Give the engine bytes in the legacy encoding, some of which stand in
+    /// for the presses at the end of `riders`.
+    fn feed_engine(&mut self, bytes: &[u8], out: &mut Released<A>) {
         let had = self.engine_held + bytes.len();
         let scanned = self.engine.scan(bytes);
         self.release(&scanned.to_pty, scanned.actions, had, out);
@@ -208,9 +250,9 @@ impl<A: Clone> KeyScanner<A> {
         self.release(&held, vec![], self.engine_held, out);
     }
 
-    /// Put what the engine let go of into `out`, swapping the kitty keys
-    /// back in. Out of the `had` bytes that the engine had, it handed back
-    /// `to_pty` and took out the bindings of `actions`.
+    /// Put what the engine let go of into `out`, along with the kitty keys
+    /// that were waiting on it. Out of the `had` bytes that the engine had,
+    /// it handed back `to_pty` and took out the bindings of `actions`.
     fn release(
         &mut self,
         to_pty: &[u8],
@@ -222,43 +264,76 @@ impl<A: Clone> KeyScanner<A> {
         let mut pos = 0;
         let mut handed_back = 0;
         for (offset, (len, action)) in actions {
-            self.swap_back(&to_pty[handed_back..offset], &mut pos, &mut out.to_pty);
+            self.hand_back(&to_pty[handed_back..offset], &mut pos, &mut out.to_pty);
             handed_back = offset;
-            // The engine took the binding out, and the kitty keys that were
-            // swapped for its bytes go with it.
+            // The engine took the binding out, so the presses that were
+            // swapped for its bytes go, and their releases are to follow.
             pos += len;
-            while self.swapped.front().is_some_and(|(at, _)| *at < pos) {
-                self.swapped.pop_front();
+            while self.riders.front().is_some_and(|rider| rider.at < pos) {
+                let Some(rider) = self.riders.pop_front() else { break };
+                if !rider.press {
+                    self.pass_release(&rider, &mut out.to_pty);
+                } else if !self.unreleased.contains(&rider.code) {
+                    self.unreleased.push(rider.code);
+                }
             }
             out.actions.push((out.to_pty.len(), action));
         }
-        self.swap_back(&to_pty[handed_back..], &mut pos, &mut out.to_pty);
+        self.hand_back(&to_pty[handed_back..], &mut pos, &mut out.to_pty);
+
+        // A release with no held back byte in front of it has nothing left
+        // to wait for.
+        while self.riders.front().is_some_and(|rider| !rider.press && rider.at <= pos) {
+            let Some(rider) = self.riders.pop_front() else { break };
+            self.pass_release(&rider, &mut out.to_pty);
+        }
 
         // What is left is what the engine is still holding back.
-        for (at, _) in &mut self.swapped {
-            *at -= pos;
+        for rider in &mut self.riders {
+            rider.at -= pos;
         }
         self.engine_held = had - pos;
     }
 
-    /// Append `bytes` to `to_pty`, with the kitty keys that were swapped
-    /// for any of them swapped back in. `pos` is how far into the bytes
-    /// that the engine had `bytes` starts.
-    fn swap_back(&mut self, mut bytes: &[u8], pos: &mut usize, to_pty: &mut Vec<u8>) {
-        while !bytes.is_empty() {
-            let plain = match self.swapped.front() {
-                Some((at, _)) if *at < *pos + bytes.len() => *at - *pos,
-                _ => break,
-            };
+    /// Append `bytes` to `to_pty`, with each press that was swapped for one
+    /// of them swapped back in, and the releases in among them. `pos` is
+    /// how far into the bytes that the engine had `bytes` starts.
+    fn hand_back(&mut self, mut bytes: &[u8], pos: &mut usize, to_pty: &mut Vec<u8>) {
+        while self.riders.front().is_some_and(|rider| rider.at < *pos + bytes.len()) {
+            let Some(rider) = self.riders.pop_front() else { break };
+            let plain = rider.at - *pos;
             to_pty.extend_from_slice(&bytes[..plain]);
-            if let Some((_, key)) = self.swapped.pop_front() {
-                to_pty.extend_from_slice(&key);
+            bytes = &bytes[plain..];
+            *pos += plain;
+            if rider.press {
+                self.pass_press(rider.code);
+                to_pty.extend_from_slice(&rider.raw);
+                bytes = &bytes[1..];
+                *pos += 1;
+            } else {
+                self.pass_release(&rider, to_pty);
             }
-            bytes = &bytes[plain + 1..];
-            *pos += plain + 1;
         }
         to_pty.extend_from_slice(bytes);
         *pos += bytes.len();
+    }
+
+    /// Note that the press of a key is being passed on, so its release is
+    /// to be as well. That holds even if an earlier press of the key got
+    /// taken out as part of a binding and never had its release show up.
+    fn pass_press(&mut self, code: u32) {
+        self.unreleased.retain(|unreleased| *unreleased != code);
+    }
+
+    /// Pass on the release of a key, unless its press got taken out as
+    /// part of a binding, which the release then goes the way of.
+    fn pass_release(&mut self, release: &Rider, to_pty: &mut Vec<u8>) {
+        match self.unreleased.iter().position(|code| *code == release.code) {
+            Some(i) => {
+                self.unreleased.swap_remove(i);
+            }
+            None => to_pty.extend_from_slice(&release.raw),
+        }
     }
 
     /// Hand over any input that is being held back, either for a key
@@ -269,6 +344,7 @@ impl<A: Clone> KeyScanner<A> {
         let mut out = Released { to_pty: vec![], actions: vec![] };
         self.flush_engine(&mut out);
         out.to_pty.append(&mut self.partial_key);
+        self.unreleased.clear();
         out.to_pty
     }
 }

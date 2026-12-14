@@ -23,9 +23,10 @@ use std::borrow::Cow;
 
 use proptest::prelude::*;
 use shpool_vterm::{
-    term::{control_codes, ControlCodes},
+    term::{control_codes, ControlCode, ControlCodes},
     BindingError, Chord, ContentRegion, KeyScanner, Mods, Size, Term,
 };
+use smallvec::smallvec;
 
 // The bytes that terminals send for these chords outside of the kitty
 // keyboard protocol.
@@ -83,6 +84,20 @@ fn scanner(bindings: &[(&str, Action)]) -> KeyScanner<Action> {
 /// the legacy encoding sent as escape codes.
 const DISAMBIGUATE: u16 = 1;
 
+/// The kitty keyboard protocol flag that has keys say whether they went
+/// down, repeated from being held down, or came back up.
+const REPORT_EVENT_TYPES: u16 = 2;
+
+/// The kitty keyboard protocol flags that have keys say what they are on
+/// other layouts, and what text they type.
+const REPORT_ALTERNATE_KEYS: u16 = 4;
+const REPORT_TEXT: u16 = 16;
+
+/// The kitty keyboard protocol's event types.
+const PRESS: u16 = 1;
+const REPEAT: u16 = 2;
+const RELEASE: u16 = 3;
+
 /// What the kitty keyboard protocol sends as the modifiers of a key with
 /// Ctrl held down, which is one more than the Ctrl bit.
 const KITTY_CTRL: u16 = 5;
@@ -131,6 +146,13 @@ fn kitty_ctrl(key: u8) -> Vec<u8> {
 /// Ctrl-Space and then Ctrl-q, as the kitty keyboard protocol sends them.
 fn kitty_detach() -> Vec<u8> {
     [kitty_ctrl(b' '), kitty_ctrl(b'q')].concat()
+}
+
+/// `key` going down, repeating or coming back up with Ctrl held down, as
+/// the kitty keyboard protocol sends it once the app has asked for event
+/// types.
+fn kitty_ctrl_event(key: u8, event: u16) -> Vec<u8> {
+    input![ControlCodes::kitty_keyboard_key_event(key.into(), KITTY_CTRL, event)]
 }
 
 /// What came of scanning some chunks of input.
@@ -695,6 +717,139 @@ fn scanner_follows_changes_to_the_term() {
     assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
 }
 
+#[test]
+fn key_releases_do_not_get_in_the_way_of_a_binding() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let input = [
+        b"ls".to_vec(),
+        kitty_ctrl_event(b' ', PRESS),
+        kitty_ctrl_event(b' ', RELEASE),
+        kitty_ctrl_event(b'q', PRESS),
+        kitty_ctrl_event(b'q', RELEASE),
+        b"x".to_vec(),
+    ]
+    .concat();
+    // The releases go along with the presses that the binding took out.
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"lsx", &[(2, Action::Detach)], b""));
+}
+
+#[test]
+fn releases_that_come_after_a_binding_are_taken_out_too() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let presses = [kitty_ctrl_event(b' ', PRESS), kitty_ctrl_event(b'q', PRESS)].concat();
+    let releases = [kitty_ctrl_event(b'q', RELEASE), kitty_ctrl_event(b' ', RELEASE)].concat();
+    assert_eq!(
+        scan_chunks(&mut scanner, &[&presses, b"ls", &releases, b"x"]),
+        outcome(b"lsx", &[(0, Action::Detach)], b"")
+    );
+}
+
+#[test]
+fn key_releases_stay_in_place_when_a_binding_falls_through() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let input = [
+        kitty_ctrl_event(b' ', PRESS),
+        kitty_ctrl_event(b' ', RELEASE),
+        kitty_ctrl_event(b'x', PRESS),
+        kitty_ctrl_event(b'x', RELEASE),
+    ]
+    .concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+}
+
+#[test]
+fn key_release_is_held_back_along_with_a_partway_pressed_binding() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let press = kitty_ctrl_event(b' ', PRESS);
+    let release = kitty_ctrl_event(b' ', RELEASE);
+
+    assert!(scanner.scan(&press).to_pty.is_empty());
+    assert!(scanner.scan(&release).to_pty.is_empty());
+    assert_eq!(scanner.flush(), [press, release].concat());
+}
+
+// The app saw this key go down, so it has to see it come back up, even
+// though that happens in the middle of a binding.
+#[test]
+fn release_of_a_key_from_before_a_binding_goes_through() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let x_press = kitty_ctrl_event(b'x', PRESS);
+    let x_release = kitty_ctrl_event(b'x', RELEASE);
+    let input = [
+        x_press.clone(),
+        kitty_ctrl_event(b' ', PRESS),
+        x_release.clone(),
+        kitty_ctrl_event(b'q', PRESS),
+    ]
+    .concat();
+
+    let want = [x_press, x_release].concat();
+    assert_eq!(
+        scan_chunks(&mut scanner, &[&input]),
+        outcome(&want, &[(want.len(), Action::Detach)], b"")
+    );
+}
+
+// A terminal that is not sending releases leaves the scanner waiting on
+// ones that never come. The next press of the key starts over.
+#[test]
+fn release_goes_through_once_its_key_is_pressed_again() {
+    let again = [kitty_ctrl_event(b'q', PRESS), kitty_ctrl_event(b'q', RELEASE)].concat();
+    let want = outcome(&again, &[(0, Action::Detach)], b"");
+
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    assert_eq!(scan_chunks(&mut scanner, &[&kitty_detach(), &again]), want);
+    assert_eq!(scan_chunks(&mut scanner, &[&[kitty_detach(), again.clone()].concat()]), want);
+}
+
+// The same goes for a key that is pressed again and then held back as the
+// start of a binding.
+#[test]
+fn release_goes_through_once_its_key_starts_another_binding() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let again = [kitty_ctrl_event(b' ', PRESS), kitty_ctrl_event(b' ', RELEASE)].concat();
+    let input = [kitty_detach(), again.clone()].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], &again));
+}
+
+// Holding a key down for long enough presses it over and over, which is
+// how it goes outside of the kitty keyboard protocol too.
+#[test]
+fn key_that_repeats_counts_as_pressed_again() {
+    let mut scanner = detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES));
+    let input = [
+        kitty_ctrl_event(b' ', PRESS),
+        kitty_ctrl_event(b' ', REPEAT),
+        kitty_ctrl_event(b'q', PRESS),
+    ]
+    .concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+
+    let input = [kitty_ctrl_event(b' ', PRESS), kitty_ctrl_event(b'q', REPEAT)].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
+}
+
+#[test]
+fn alternate_keys_and_text_do_not_change_the_chord() {
+    let flags = DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS | REPORT_TEXT;
+    let mut scanner = detach_scanner(&kitty_term(flags));
+    let key = |params| ControlCode::CSI { params, intermediates: smallvec![], action: 'u' };
+
+    // Ctrl-Space with its shifted key and the key that it is on a US
+    // layout, then Ctrl-q with its shifted key, its event type and the
+    // text that it types.
+    let space = u16::from(b' ');
+    let input = input![
+        key(smallvec![smallvec![space, space, space], smallvec![KITTY_CTRL]]),
+        key(smallvec![
+            smallvec![u16::from(b'q'), u16::from(b'Q')],
+            smallvec![KITTY_CTRL, PRESS],
+            smallvec![u16::from(CTRL_Q)]
+        ])
+    ];
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
+}
+
 /// The bindings that the slicing properties scan for, which between them
 /// have keys that are control bytes, plain text and the ESC byte.
 fn slicing_scanner(term: &Term) -> KeyScanner<Action> {
@@ -716,6 +871,10 @@ fn stream_parts() -> Vec<Vec<u8>> {
         kitty_ctrl(b'q'),
         kitty_ctrl(b'['),
         kitty_ctrl(b'x'),
+        kitty_ctrl_event(b' ', REPEAT),
+        kitty_ctrl_event(b' ', RELEASE),
+        kitty_ctrl_event(b'q', RELEASE),
+        kitty_ctrl_event(b'x', RELEASE),
         escape_key,
         up_arrow,
         alt_a,

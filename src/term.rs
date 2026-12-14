@@ -1959,6 +1959,17 @@ impl ControlCodes {
         Self::csi(b"", std::iter::once(code).chain(modifiers), 'u')
     }
 
+    /// `CSI code ; modifiers : event u`, which a terminal sends for a key
+    /// once an app has asked the kitty keyboard protocol for event types.
+    /// The event is 1 for a press, 2 for a repeat and 3 for a release.
+    pub fn kitty_keyboard_key_event(code: u16, modifiers: u16, event: u16) -> ControlCode {
+        ControlCode::CSI {
+            params: smallvec![smallvec![code], smallvec![modifiers, event]],
+            intermediates: smallvec![],
+            action: 'u',
+        }
+    }
+
     /// `CSI ? Ps ; ... c`, which a terminal sends to report its primary
     /// device attributes.
     pub fn primary_device_attributes_report(attrs: &[u16]) -> ControlCode {

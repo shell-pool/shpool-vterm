@@ -98,15 +98,28 @@ const LOCK_MODS: u8 = 1 << 6 | 1 << 7;
 /// What `read_key` made of some input from the terminal.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Key {
-    /// A key that takes up the first `len` bytes. `chord` is None if it is
-    /// not the press of a chord that we can make sense of.
+    /// A key that takes up the first `len` bytes. `event` is None if we
+    /// cannot make sense of it.
     Complete {
         len: usize,
-        chord: Option<Chord>,
+        event: Option<KeyEvent>,
     },
     /// The input ran out before the key did.
     Incomplete,
     NotAKey,
+}
+
+/// A key going down or coming back up.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KeyEvent {
+    /// The code of the key, which its press and its release share.
+    pub code: u32,
+    /// Whether the key came back up. A key that repeats from being held
+    /// down counts as going down again.
+    pub release: bool,
+    /// The key along with the modifiers held down. None if those are not
+    /// ones that a chord can have.
+    pub chord: Option<Chord>,
 }
 
 /// Read a `CSI ... u` key in the protocol's encoding from the start of
@@ -120,7 +133,7 @@ pub(crate) fn read_key(buf: &[u8]) -> Key {
     for (i, byte) in buf.iter().enumerate().take(MAX_KEY_LEN).skip(2) {
         match byte {
             b'0'..=b'9' | b';' | b':' => {}
-            b'u' => return Key::Complete { len: i + 1, chord: key_chord(&buf[2..i]) },
+            b'u' => return Key::Complete { len: i + 1, event: key_event(&buf[2..i]) },
             _ => return Key::NotAKey,
         }
     }
@@ -131,25 +144,60 @@ pub(crate) fn read_key(buf: &[u8]) -> Key {
     }
 }
 
-/// The chord that a key with these params is a press of.
-fn key_chord(params: &[u8]) -> Option<Chord> {
-    // Only `code` and `code ; modifiers` are handled so far. The alternate
-    // keys, event types and text of the other forms all bring a `:` or a
-    // third param with them.
+/// The key event that the params of a key are for. In full, the params are
+/// `code:alternates ; modifiers:event ; text`.
+fn key_event(params: &[u8]) -> Option<KeyEvent> {
     let mut params = params.split(|byte| *byte == b';');
-    let code = parse_number(params.next()?)?;
-    let mods = match params.next() {
-        Some(mods) => parse_number(mods)?,
-        None => 1,
+
+    // The alternates are the key on other layouts and with shift held
+    // down, which chords do not go by.
+    let mut codes = subparams(params.next()?);
+    let code = parse_number(codes.next()?)?;
+    if !codes.all(is_number_or_empty) {
+        return None;
+    }
+
+    let mut mods_and_event = subparams(params.next().unwrap_or_default());
+    let mods = match mods_and_event.next()? {
+        [] => 1,
+        mods => parse_number(mods)?,
     };
+    let event = match mods_and_event.next() {
+        None | Some([]) => 1,
+        Some(event) => parse_number(event)?,
+    };
+    if mods_and_event.next().is_some() {
+        return None;
+    }
+
+    // The text that the key types does not change which chord it is.
+    if !subparams(params.next().unwrap_or_default()).all(is_number_or_empty) {
+        return None;
+    }
     if params.next().is_some() {
         return None;
     }
 
+    let release = match event {
+        // A press, or a repeat from the key being held down.
+        1 | 2 => false,
+        3 => true,
+        _ => return None,
+    };
     // The modifiers are sent with one added to them.
-    let mods = u8::try_from(mods.checked_sub(1)?).ok()?;
-    let mods = Mods::from_bits(mods & !LOCK_MODS)?;
-    Some(Chord::new(char::from_u32(code)?, mods))
+    let mods = u8::try_from(mods.checked_sub(1)?).ok();
+    let mods = mods.and_then(|mods| Mods::from_bits(mods & !LOCK_MODS));
+    let chord = mods.and_then(|mods| Some(Chord::new(char::from_u32(code)?, mods)));
+    Some(KeyEvent { code, release, chord })
+}
+
+/// The parts of a param, which colons separate.
+fn subparams(param: &[u8]) -> impl Iterator<Item = &[u8]> {
+    param.split(|byte| *byte == b':')
+}
+
+fn is_number_or_empty(subparam: &[u8]) -> bool {
+    subparam.is_empty() || parse_number(subparam).is_some()
 }
 
 fn parse_number(digits: &[u8]) -> Option<u32> {
@@ -374,8 +422,20 @@ mod tests {
         assert_eq!(replay(&stack), b"\x1b[>1u\x1b[>0u");
     }
 
-    fn complete(len: usize, chord: Option<Chord>) -> Key {
-        Key::Complete { len, chord }
+    /// The key that `buf` holds, which should take up all of it.
+    fn read_whole(buf: &[u8]) -> Option<KeyEvent> {
+        match read_key(buf) {
+            Key::Complete { len, event } if len == buf.len() => event,
+            key => panic!("{:?} read as {key:?}", String::from_utf8_lossy(buf)),
+        }
+    }
+
+    fn press(code: u32, chord: Option<Chord>) -> Option<KeyEvent> {
+        Some(KeyEvent { code, release: false, chord })
+    }
+
+    fn release(code: u32, chord: Option<Chord>) -> Option<KeyEvent> {
+        Some(KeyEvent { code, release: true, chord })
     }
 
     fn chord(key: char) -> Option<Chord> {
@@ -387,45 +447,83 @@ mod tests {
     }
 
     #[test]
-    fn reads_keys() {
-        let cases: [(&[u8], Key); 11] = [
-            (b"\x1b[32;5u", complete(7, ctrl(' '))),
-            (b"\x1b[113;5u", complete(8, ctrl('q'))),
-            (b"\x1b[49;5u", complete(7, ctrl('1'))),
+    fn reads_key_presses() {
+        let cases: [(&[u8], Option<KeyEvent>); 10] = [
+            (b"\x1b[32;5u", press(32, ctrl(' '))),
+            (b"\x1b[113;5u", press(113, ctrl('q'))),
+            (b"\x1b[49;5u", press(49, ctrl('1'))),
             // The modifiers can be left out.
-            (b"\x1b[97u", complete(5, chord('a'))),
-            (b"\x1b[97;1u", complete(7, chord('a'))),
+            (b"\x1b[97u", press(97, chord('a'))),
+            (b"\x1b[97;1u", press(97, chord('a'))),
             // The Esc key.
-            (b"\x1b[27u", complete(5, chord('\x1b'))),
-            // Only the key itself gets read.
-            (b"\x1b[32;5uls", complete(7, ctrl(' '))),
+            (b"\x1b[27u", press(27, chord('\x1b'))),
             // Caps lock and num lock do not change which chord it is.
-            (b"\x1b[32;69u", complete(8, ctrl(' '))),
-            (b"\x1b[32;133u", complete(9, ctrl(' '))),
-            (b"\x1b[32;197u", complete(9, ctrl(' '))),
+            (b"\x1b[32;69u", press(32, ctrl(' '))),
+            (b"\x1b[32;133u", press(32, ctrl(' '))),
+            (b"\x1b[32;197u", press(32, ctrl(' '))),
             // Shift is not a modifier that chords can have yet.
-            (b"\x1b[32;6u", complete(7, None)),
+            (b"\x1b[32;6u", press(32, None)),
         ];
         for (buf, want) in cases {
-            assert_eq!(read_key(buf), want, "reading {:?}", String::from_utf8_lossy(buf));
+            assert_eq!(read_whole(buf), want, "reading {:?}", String::from_utf8_lossy(buf));
         }
     }
 
     #[test]
-    fn keys_in_other_forms_are_not_chords() {
+    fn reads_event_types() {
+        let cases: [(&[u8], Option<KeyEvent>); 6] = [
+            (b"\x1b[32;5:1u", press(32, ctrl(' '))),
+            // A repeat from the key being held down.
+            (b"\x1b[32;5:2u", press(32, ctrl(' '))),
+            (b"\x1b[32;5:3u", release(32, ctrl(' '))),
+            // The modifiers can be left out in front of the event type.
+            (b"\x1b[97;:3u", release(97, chord('a'))),
+            (b"\x1b[32;6:3u", release(32, None)),
+            // Not an event type that there is.
+            (b"\x1b[32;5:4u", None),
+        ];
+        for (buf, want) in cases {
+            assert_eq!(read_whole(buf), want, "reading {:?}", String::from_utf8_lossy(buf));
+        }
+    }
+
+    #[test]
+    fn alternate_keys_and_text_do_not_change_the_chord() {
+        let cases: [(&[u8], Option<KeyEvent>); 6] = [
+            // The key with shift held down, the key on a US layout, or both.
+            (b"\x1b[113:81;5u", press(113, ctrl('q'))),
+            (b"\x1b[113::113;5u", press(113, ctrl('q'))),
+            (b"\x1b[113:81:113;5u", press(113, ctrl('q'))),
+            // The text that the key types.
+            (b"\x1b[97;;97u", press(97, chord('a'))),
+            (b"\x1b[97;1;97:98u", press(97, chord('a'))),
+            // Everything at once.
+            (b"\x1b[113:81:113;5:3;113u", release(113, ctrl('q'))),
+        ];
+        for (buf, want) in cases {
+            assert_eq!(read_whole(buf), want, "reading {:?}", String::from_utf8_lossy(buf));
+        }
+    }
+
+    #[test]
+    fn only_the_key_itself_gets_read() {
+        let event = press(32, ctrl(' '));
+        assert_eq!(read_key(b"\x1b[32;5uls"), Key::Complete { len: 7, event });
+    }
+
+    #[test]
+    fn keys_with_bad_params_are_not_made_sense_of() {
         let cases: [&[u8]; 7] = [
             b"\x1b[u",
             b"\x1b[;5u",
             b"\x1b[32;0u",
-            // A release of Ctrl-Space, then Ctrl-Space with text and with
-            // an alternate key.
-            b"\x1b[32;5:3u",
-            b"\x1b[32;5;97u",
-            b"\x1b[32:64;5u",
+            b"\x1b[32;5:1:1u",
+            b"\x1b[32;5;97;97u",
             b"\x1b[99999999999;5u",
+            b"\x1b[32:99999999999;5u",
         ];
         for buf in cases {
-            assert_eq!(read_key(buf), complete(buf.len(), None), "reading {buf:?}");
+            assert_eq!(read_whole(buf), None, "reading {buf:?}");
         }
     }
 
