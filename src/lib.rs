@@ -126,6 +126,10 @@ impl Term {
     /// Each binding is the chords to press, one after another, and the
     /// action to report once they have been. Make a new scanner for every
     /// terminal that attaches.
+    ///
+    /// Fails if a binding has no chords or has a chord that the scanner
+    /// does not know the key code for, or if a binding starts with the
+    /// whole of another.
     pub fn key_scanner<A: Clone>(
         &self,
         bindings: impl IntoIterator<Item = (Vec<Chord>, A)>,
