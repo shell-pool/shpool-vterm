@@ -41,10 +41,19 @@ struct Rider {
     /// The code of the key.
     code: u32,
     raw: RawKey,
-    /// Whether this is a press, which the engine got a byte in the legacy
-    /// encoding for, at `at`. Otherwise it is a release, which the engine
-    /// did not hear of.
-    press: bool,
+    kind: RiderKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RiderKind {
+    /// The press of a key that the engine got a byte in the legacy
+    /// encoding for, which is the byte at `at`.
+    Press,
+    /// The release of a key, which the engine did not hear of.
+    Release,
+    /// The press of a modifier key. The engine did not hear of it either,
+    /// since chords say for themselves which modifiers are held down.
+    Modifier,
 }
 
 /// Scans the input that an attached terminal sends for key bindings.
@@ -61,8 +70,9 @@ struct Rider {
 /// Keys are recognized in the encoding that terminals have always used.
 /// Once an attach handshake has found that the terminal supports the kitty
 /// keyboard protocol, they are recognized in its encoding as well. Keys
-/// coming back up do not get in the way of a binding, and the release of a
-/// key gets taken out along with a press that was part of a binding.
+/// coming back up do not get in the way of a binding, and neither do
+/// modifier keys going down. The release of a key gets taken out along
+/// with a press that was part of a binding.
 ///
 /// # Example
 ///
@@ -160,17 +170,21 @@ impl<A: Clone> KeyScanner<A> {
                         let raw = &buf[pos..pos + len];
                         pos += len;
                         let at = self.engine_held + for_engine.len();
-                        let rider = |code, press| Rider { at, code, raw: raw.into(), press };
+                        let rider = |code, kind| Rider { at, code, raw: raw.into(), kind };
                         match event {
-                            // The engine does not hear of a release, which
-                            // stays where it is among the keys around it.
+                            // The engine does not hear of a release, or of
+                            // a modifier key going down. Those stay where
+                            // they are among the keys around them.
                             Some(KeyEvent { code, release: true, .. }) => {
-                                self.riders.push_back(rider(code, false));
+                                self.riders.push_back(rider(code, RiderKind::Release));
+                            }
+                            Some(KeyEvent { code, .. }) if kitty::is_modifier_key(code) => {
+                                self.riders.push_back(rider(code, RiderKind::Modifier));
                             }
                             Some(KeyEvent { code, chord, .. }) => {
                                 match chord.and_then(|chord| chord.legacy_byte()) {
                                     Some(byte) => {
-                                        self.riders.push_back(rider(code, true));
+                                        self.riders.push_back(rider(code, RiderKind::Press));
                                         for_engine.push(byte);
                                     }
                                     None => {
@@ -271,8 +285,8 @@ impl<A: Clone> KeyScanner<A> {
             pos += len;
             while self.riders.front().is_some_and(|rider| rider.at < pos) {
                 let Some(rider) = self.riders.pop_front() else { break };
-                if !rider.press {
-                    self.pass_release(&rider, &mut out.to_pty);
+                if rider.kind != RiderKind::Press {
+                    self.pass_unheard(&rider, &mut out.to_pty);
                 } else if !self.unreleased.contains(&rider.code) {
                     self.unreleased.push(rider.code);
                 }
@@ -281,11 +295,12 @@ impl<A: Clone> KeyScanner<A> {
         }
         self.hand_back(&to_pty[handed_back..], &mut pos, &mut out.to_pty);
 
-        // A release with no held back byte in front of it has nothing left
-        // to wait for.
-        while self.riders.front().is_some_and(|rider| !rider.press && rider.at <= pos) {
+        // A key that the engine did not hear of, with no held back byte in
+        // front of it, has nothing left to wait for.
+        let unheard = |rider: &Rider| rider.kind != RiderKind::Press && rider.at <= pos;
+        while self.riders.front().is_some_and(unheard) {
             let Some(rider) = self.riders.pop_front() else { break };
-            self.pass_release(&rider, &mut out.to_pty);
+            self.pass_unheard(&rider, &mut out.to_pty);
         }
 
         // What is left is what the engine is still holding back.
@@ -296,8 +311,9 @@ impl<A: Clone> KeyScanner<A> {
     }
 
     /// Append `bytes` to `to_pty`, with each press that was swapped for one
-    /// of them swapped back in, and the releases in among them. `pos` is
-    /// how far into the bytes that the engine had `bytes` starts.
+    /// of them swapped back in, and the keys that the engine did not hear
+    /// of in among them. `pos` is how far into the bytes that the engine
+    /// had `bytes` starts.
     fn hand_back(&mut self, mut bytes: &[u8], pos: &mut usize, to_pty: &mut Vec<u8>) {
         while self.riders.front().is_some_and(|rider| rider.at < *pos + bytes.len()) {
             let Some(rider) = self.riders.pop_front() else { break };
@@ -305,13 +321,13 @@ impl<A: Clone> KeyScanner<A> {
             to_pty.extend_from_slice(&bytes[..plain]);
             bytes = &bytes[plain..];
             *pos += plain;
-            if rider.press {
+            if rider.kind == RiderKind::Press {
                 self.pass_press(rider.code);
                 to_pty.extend_from_slice(&rider.raw);
                 bytes = &bytes[1..];
                 *pos += 1;
             } else {
-                self.pass_release(&rider, to_pty);
+                self.pass_unheard(&rider, to_pty);
             }
         }
         to_pty.extend_from_slice(bytes);
@@ -325,15 +341,17 @@ impl<A: Clone> KeyScanner<A> {
         self.unreleased.retain(|unreleased| *unreleased != code);
     }
 
-    /// Pass on the release of a key, unless its press got taken out as
-    /// part of a binding, which the release then goes the way of.
-    fn pass_release(&mut self, release: &Rider, to_pty: &mut Vec<u8>) {
-        match self.unreleased.iter().position(|code| *code == release.code) {
-            Some(i) => {
+    /// Pass on a key that the engine did not hear of. The release of a key
+    /// whose press got taken out as part of a binding goes the way of the
+    /// press instead.
+    fn pass_unheard(&mut self, rider: &Rider, to_pty: &mut Vec<u8>) {
+        if rider.kind == RiderKind::Release {
+            if let Some(i) = self.unreleased.iter().position(|code| *code == rider.code) {
                 self.unreleased.swap_remove(i);
+                return;
             }
-            None => to_pty.extend_from_slice(&release.raw),
         }
+        to_pty.extend_from_slice(&rider.raw);
     }
 
     /// Hand over any input that is being held back, either for a key

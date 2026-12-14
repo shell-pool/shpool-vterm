@@ -95,6 +95,20 @@ const MAX_KEY_LEN: usize = 64;
 /// for a different chord.
 const LOCK_MODS: u8 = 1 << 6 | 1 << 7;
 
+/// The codes of the Caps Lock and Num Lock keys.
+const CAPS_LOCK_KEY: u32 = 57358;
+const NUM_LOCK_KEY: u32 = 57360;
+
+/// The codes of the other modifier keys: the left and right Shift, Ctrl,
+/// Alt, Super, Hyper and Meta keys, then the ISO level 3 and 5 Shift keys.
+const MODIFIER_KEYS: std::ops::RangeInclusive<u32> = 57441..=57454;
+
+/// Whether `code` is the key of a modifier. Those only get sent as keys of
+/// their own once an app asks for every key as an escape code.
+pub(crate) fn is_modifier_key(code: u32) -> bool {
+    matches!(code, CAPS_LOCK_KEY | NUM_LOCK_KEY) || MODIFIER_KEYS.contains(&code)
+}
+
 /// What `read_key` made of some input from the terminal.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Key {
@@ -509,6 +523,20 @@ mod tests {
     fn only_the_key_itself_gets_read() {
         let event = press(32, ctrl(' '));
         assert_eq!(read_key(b"\x1b[32;5uls"), Key::Complete { len: 7, event });
+    }
+
+    #[test]
+    fn modifier_keys() {
+        // Caps Lock, Num Lock, left Shift, left Ctrl, right Meta and ISO
+        // level 5 Shift.
+        for code in [57358, 57360, 57441, 57442, 57452, 57454] {
+            assert!(is_modifier_key(code), "{code}");
+        }
+        // Space, q, Esc, Scroll Lock, and the keys on either side of the
+        // run of modifier keys.
+        for code in [32, 113, 27, 57359, 57440, 57455] {
+            assert!(!is_modifier_key(code), "{code}");
+        }
     }
 
     #[test]

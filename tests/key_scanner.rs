@@ -93,6 +93,10 @@ const REPORT_EVENT_TYPES: u16 = 2;
 const REPORT_ALTERNATE_KEYS: u16 = 4;
 const REPORT_TEXT: u16 = 16;
 
+/// The kitty keyboard protocol flag that has every key sent as an escape
+/// code, which is when modifier keys start showing up as keys of their own.
+const REPORT_ALL_KEYS: u16 = 8;
+
 /// The kitty keyboard protocol's event types.
 const PRESS: u16 = 1;
 const REPEAT: u16 = 2;
@@ -101,6 +105,18 @@ const RELEASE: u16 = 3;
 /// What the kitty keyboard protocol sends as the modifiers of a key with
 /// Ctrl held down, which is one more than the Ctrl bit.
 const KITTY_CTRL: u16 = 5;
+
+/// What the kitty keyboard protocol sends as the modifiers of a key with
+/// no modifiers held down.
+const KITTY_NO_MODS: u16 = 1;
+
+/// The kitty keyboard protocol's codes for some keys that type no text.
+const CAPS_LOCK: u16 = 57358;
+const SCROLL_LOCK: u16 = 57359;
+const NUM_LOCK: u16 = 57360;
+const LEFT_SHIFT: u16 = 57441;
+const LEFT_CONTROL: u16 = 57442;
+const ISO_LEVEL5_SHIFT: u16 = 57454;
 
 /// Have a terminal that supports the kitty keyboard protocol attach to
 /// `term`.
@@ -153,6 +169,16 @@ fn kitty_detach() -> Vec<u8> {
 /// types.
 fn kitty_ctrl_event(key: u8, event: u16) -> Vec<u8> {
     input![ControlCodes::kitty_keyboard_key_event(key.into(), KITTY_CTRL, event)]
+}
+
+/// The Ctrl key itself going down, which counts as held down from then on.
+fn ctrl_key_down() -> Vec<u8> {
+    input![ControlCodes::kitty_keyboard_key_event(LEFT_CONTROL, KITTY_CTRL, PRESS)]
+}
+
+/// The Ctrl key itself coming back up, which leaves no modifiers held down.
+fn ctrl_key_up() -> Vec<u8> {
+    input![ControlCodes::kitty_keyboard_key_event(LEFT_CONTROL, KITTY_NO_MODS, RELEASE)]
 }
 
 /// What came of scanning some chunks of input.
@@ -850,6 +876,87 @@ fn alternate_keys_and_text_do_not_change_the_chord() {
     assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(b"", &[(0, Action::Detach)], b""));
 }
 
+/// A scanner for an app that has asked for every key as an escape code,
+/// along with the keys coming back up.
+fn all_keys_scanner() -> KeyScanner<Action> {
+    detach_scanner(&kitty_term(DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALL_KEYS))
+}
+
+// Letting go of Ctrl between the chords of a binding is still pressing the
+// binding. The app gets to see everything that the Ctrl key did.
+#[test]
+fn modifier_keys_do_not_get_in_the_way_of_a_binding() {
+    let mut scanner = all_keys_scanner();
+    let input = [
+        ctrl_key_down(),
+        kitty_ctrl_event(b' ', PRESS),
+        kitty_ctrl_event(b' ', RELEASE),
+        ctrl_key_up(),
+        ctrl_key_down(),
+        kitty_ctrl_event(b'q', PRESS),
+        kitty_ctrl_event(b'q', RELEASE),
+        ctrl_key_up(),
+    ]
+    .concat();
+
+    let before = [ctrl_key_down(), ctrl_key_up(), ctrl_key_down()].concat();
+    let want = [before.clone(), ctrl_key_up()].concat();
+    assert_eq!(
+        scan_chunks(&mut scanner, &[&input]),
+        outcome(&want, &[(before.len(), Action::Detach)], b"")
+    );
+}
+
+#[test]
+fn modifier_keys_stay_in_place_when_a_binding_falls_through() {
+    let mut scanner = all_keys_scanner();
+    let input = [
+        ctrl_key_down(),
+        kitty_ctrl_event(b' ', PRESS),
+        ctrl_key_up(),
+        ctrl_key_down(),
+        kitty_ctrl_event(b'x', PRESS),
+        ctrl_key_up(),
+    ]
+    .concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+}
+
+#[test]
+fn modifier_key_is_held_back_along_with_a_partway_pressed_binding() {
+    let mut scanner = all_keys_scanner();
+    let press = kitty_ctrl_event(b' ', PRESS);
+    let modifier = ctrl_key_down();
+
+    assert!(scanner.scan(&press).to_pty.is_empty());
+    assert!(scanner.scan(&modifier).to_pty.is_empty());
+    assert_eq!(scanner.flush(), [press, modifier].concat());
+}
+
+#[test]
+fn every_modifier_key_can_go_down_partway_through_a_binding() {
+    let pairs = LEFT_SHIFT..=ISO_LEVEL5_SHIFT;
+    for modifier in [CAPS_LOCK, NUM_LOCK].into_iter().chain(pairs) {
+        let mut scanner = all_keys_scanner();
+        let modifier = input![ControlCodes::kitty_keyboard_key(modifier, Some(KITTY_CTRL))];
+        let input = [kitty_ctrl(b' '), modifier.clone(), kitty_ctrl(b'q')].concat();
+        assert_eq!(
+            scan_chunks(&mut scanner, &[&input]),
+            outcome(&modifier, &[(modifier.len(), Action::Detach)], b""),
+            "{modifier:?}"
+        );
+    }
+}
+
+// Scroll Lock types no text either, but it is not a modifier.
+#[test]
+fn other_keys_that_type_no_text_still_end_a_binding() {
+    let mut scanner = all_keys_scanner();
+    let scroll_lock = input![ControlCodes::kitty_keyboard_key(SCROLL_LOCK, Some(KITTY_CTRL))];
+    let input = [kitty_ctrl(b' '), scroll_lock, kitty_ctrl(b'q')].concat();
+    assert_eq!(scan_chunks(&mut scanner, &[&input]), outcome(&input, &[], b""));
+}
+
 /// The bindings that the slicing properties scan for, which between them
 /// have keys that are control bytes, plain text and the ESC byte.
 fn slicing_scanner(term: &Term) -> KeyScanner<Action> {
@@ -875,6 +982,8 @@ fn stream_parts() -> Vec<Vec<u8>> {
         kitty_ctrl_event(b' ', RELEASE),
         kitty_ctrl_event(b'q', RELEASE),
         kitty_ctrl_event(b'x', RELEASE),
+        ctrl_key_down(),
+        ctrl_key_up(),
         escape_key,
         up_arrow,
         alt_a,
