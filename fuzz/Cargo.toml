@@ -10,12 +10,28 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
-shpool-vterm = { path = ".." }
+# The scanner and attach sessions build their input out of the named control
+# codes and look at the keyboard state, both of which are internal.
+shpool-vterm = { path = "..", features = ["unstable-internal-test"] }
 unicode-width = "0.2"
 
 [[bin]]
 name = "restore"
 path = "fuzz_targets/restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scanner"
+path = "fuzz_targets/scanner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attach"
+path = "fuzz_targets/attach.rs"
 test = false
 doc = false
 bench = false

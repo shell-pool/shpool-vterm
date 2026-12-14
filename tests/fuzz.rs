@@ -12,18 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Replays the inputs that once made the `restore` fuzz target in `fuzz/`
-//! fail, so that the bugs they found stay fixed.
+//! Replays the inputs that once made the fuzz targets in `fuzz/` fail, so
+//! that the bugs they found stay fixed.
 
 #[path = "support/fuzz.rs"]
 mod fuzz;
+#[path = "support/fuzz_attach.rs"]
+mod fuzz_attach;
+#[path = "support/fuzz_scanner.rs"]
+mod fuzz_scanner;
 
 use arbitrary::{Arbitrary, Unstructured};
-use std::path::Path;
+use std::{fmt::Debug, path::Path};
 
-#[test]
-fn restore_regressions() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzz/restore");
+/// Run `check` on the session that each input saved for `target` decodes
+/// to.
+fn replay<S>(target: &str, check: impl Fn(&S))
+where
+    S: for<'a> Arbitrary<'a> + Debug,
+{
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzz").join(target);
     // The directory only shows up with the first regression.
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -35,9 +43,24 @@ fn restore_regressions() {
     for path in paths {
         let data = std::fs::read(&path).expect("reading regression");
         // This is how `fuzz_target!` decodes its input too.
-        let session = fuzz::Session::arbitrary_take_rest(Unstructured::new(&data))
+        let session = S::arbitrary_take_rest(Unstructured::new(&data))
             .unwrap_or_else(|e| panic!("decoding {}: {e}", path.display()));
         eprintln!("{}: {session:#?}", path.display());
-        session.check();
+        check(&session);
     }
+}
+
+#[test]
+fn restore_regressions() {
+    replay("restore", fuzz::Session::check);
+}
+
+#[test]
+fn scanner_regressions() {
+    replay("scanner", fuzz_scanner::ScannerSession::check);
+}
+
+#[test]
+fn attach_regressions() {
+    replay("attach", fuzz_attach::AttachSession::check);
 }

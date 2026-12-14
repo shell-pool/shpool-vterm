@@ -1,0 +1,45 @@
+# Pieces of what a terminal answers an attach handshake with and of the
+# control codes that set up the state to restore, so that the fuzzer does not
+# have to find each of them one byte at a time.
+
+# Replies to the probes, whole and in pieces
+"\x1b[?0u"
+"\x1b[?1u"
+"\x1b[?31u"
+"\x1b[?62;22c"
+"\x1b[?1;2c"
+"\x1b[?"
+"\x1b["
+"\x1b"
+"u"
+"c"
+
+# Keys typed while the handshake is going on
+"\x1b[A"
+"\x1b[97;5u"
+"\x1bOP"
+"\x11"
+
+# Kitty keyboard flags
+"\x1b[>1u"
+"\x1b[>5u"
+"\x1b[>31u"
+"\x1b[=1;1u"
+"\x1b[=2;2u"
+"\x1b[=4;3u"
+"\x1b[<u"
+"\x1b[<2u"
+"\x1b[?u"
+
+# Screen state
+"\x1b[?1049h"
+"\x1b[?1049l"
+"\x1b[?47h"
+"\x1b[?47l"
+"\x1bc"
+"\x1b[!p"
+"\x1b[2J"
+"\x1b[H"
+"\x1b[1;31m"
+"\x1b]0;title\x07"
+"\x0d\x0a"

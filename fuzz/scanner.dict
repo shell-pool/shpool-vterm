@@ -1,0 +1,48 @@
+# Pieces of the keys that a terminal sends, so that the fuzzer does not have
+# to find each of them one byte at a time.
+
+# Legacy keys
+"\x00"
+"\x01"
+"\x11"
+"\x1b"
+"\x1b["
+
+# Kitty keys, whole and in pieces
+"\x1b[32;5u"
+"\x1b[97;5u"
+"\x1b[113;5u"
+"\x1b[113;5:3u"
+"\x1b[97:65;6u"
+"\x1b[97;;97u"
+"\x1b[57442u"
+"\x1b[57442;5u"
+"\x1b[57442;1:3u"
+"\x1b[27u"
+";5u"
+";5:2u"
+";5:3u"
+";1:3u"
+":3u"
+"32"
+"97"
+"113"
+"57442"
+"57448"
+
+# Other escape codes that a terminal sends
+"\x1b[A"
+"\x1b[1;5A"
+"\x1b[?1u"
+"\x1b[I"
+"\x1bOP"
+
+# What the application writes to change how keys get sent
+"\x1b[>1u"
+"\x1b[>8u"
+"\x1b[>31u"
+"\x1b[=1;1u"
+"\x1b[<u"
+"\x1b[?1049h"
+"\x1b[?1049l"
+"\x1bc"
