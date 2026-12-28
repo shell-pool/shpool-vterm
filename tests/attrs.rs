@@ -659,9 +659,19 @@ frag! {
 // about the wire format: either the application stops seeing mouse input, or
 // the client sends reports the application decodes as keystrokes.
 //
-// 1000/1002/1003 select how much the client reports (press only, press plus
-// drag, or all motion) and 1006 selects SGR encoding, which is orthogonal to
-// the other three.
+// 9/1000/1001/1002/1003 select how much the client reports (X10 press only,
+// press and release, highlight tracking, press plus drag, or all motion) and
+// 1006 selects SGR encoding, which is orthogonal to the tracking modes.
+
+frag! {
+    mouse_tracking_x10 { scrollback_lines: 10, width: 10, height: 10 }
+    <= term::ControlCodes::dec_private_modes_set(&[9])
+    => ContentRegion::All =>
+            reset_codes,
+            term::ControlCodes::cursor_position(1, 1),
+            term::control_codes().clear_attrs,
+            term::ControlCodes::dec_private_modes_set(&[9])
+}
 
 frag! {
     mouse_tracking_normal { scrollback_lines: 10, width: 10, height: 10 }
@@ -671,6 +681,16 @@ frag! {
             term::ControlCodes::cursor_position(1, 1),
             term::control_codes().clear_attrs,
             term::ControlCodes::dec_private_modes_set(&[1000])
+}
+
+frag! {
+    mouse_tracking_hilite { scrollback_lines: 10, width: 10, height: 10 }
+    <= term::ControlCodes::dec_private_modes_set(&[1001])
+    => ContentRegion::All =>
+            reset_codes,
+            term::ControlCodes::cursor_position(1, 1),
+            term::control_codes().clear_attrs,
+            term::ControlCodes::dec_private_modes_set(&[1001])
 }
 
 frag! {

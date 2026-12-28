@@ -130,6 +130,12 @@ impl Screen {
         self.grids.saved_cursor_mut()
     }
 
+    /// The cursor saved on the main screen, even while the alt screen is
+    /// active.
+    pub fn scrollback_saved_cursor(&self) -> Option<&SavedCursor> {
+        self.grids.scrollback_saved_cursor.as_ref()
+    }
+
     pub fn set_scroll_region(&mut self, scroll_region: ScrollRegion) {
         self.scroll_region = clamp_scroll_region(scroll_region, self.size);
     }

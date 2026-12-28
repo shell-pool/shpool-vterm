@@ -27,8 +27,10 @@ impl shpool_vterm::term::AsTermInput for reset_codes {
         controls.disable_reverse_screen.term_input_into(buf);
         controls.disable_application_cursor_keys.term_input_into(buf);
         controls.disable_application_keypad_mode.term_input_into(buf);
-        term::ControlCodes::dec_private_modes_reset(&[1000, 1002, 1003, 1005, 1006, 1015, 1016])
-            .term_input_into(buf);
+        term::ControlCodes::dec_private_modes_reset(&[
+            9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016,
+        ])
+        .term_input_into(buf);
         controls.disable_report_focus.term_input_into(buf);
         controls.disable_paste_mode.term_input_into(buf);
         controls.disable_linefeed_newline_mode.term_input_into(buf);

@@ -548,7 +548,9 @@ fn dump_prefix_resets_terminal_modes() {
         controls.disable_reverse_screen,
         controls.disable_application_cursor_keys,
         controls.disable_application_keypad_mode,
-        term::ControlCodes::dec_private_modes_reset(&[1000, 1002, 1003, 1005, 1006, 1015, 1016]),
+        term::ControlCodes::dec_private_modes_reset(&[
+            9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016,
+        ]),
         controls.disable_report_focus,
         controls.disable_paste_mode,
         controls.disable_linefeed_newline_mode,

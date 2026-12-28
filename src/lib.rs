@@ -211,6 +211,143 @@ impl Term {
         self.restore_buffer(dump_region, false)
     }
 
+    /// Build a buffer of control codes that resets an attached terminal back
+    /// to normal shell defaults when detaching from this session.
+    ///
+    /// Call this on a graceful detach after stopping pty output from being
+    /// forwarded to the client terminal, and write the returned bytes directly
+    /// to the client terminal before closing the connection. Stopping pty
+    /// forwarding first ensures the running application cannot emit more
+    /// escape sequences after the reset goes out and re-enable modes in the
+    /// client. Do not feed the returned bytes back into [`Term::process`]:
+    /// this leaves the session state in `self` untouched so a later
+    /// [`Term::attacher`] or [`Term::contents`] call can restore the
+    /// still-running session into the next terminal.
+    ///
+    /// Unlike [`Term::contents`], this does not clear the screen or
+    /// scrollback. Modes that affect terminal input or rendering (mouse
+    /// reporting, focus reporting, bracketed paste, application cursor/keypad
+    /// keys, `modifyOtherKeys`, synchronized output, charsets, attributes,
+    /// active hyperlinks, cursor visibility, etc.) are reset unconditionally.
+    /// State whose reset would disturb the cursor or clobber user preferences
+    /// (the alt screen, scroll region, origin mode, cursor style, palette and
+    /// functional colors, tab stops, and the kitty keyboard protocol) is reset
+    /// based on what this terminal has tracked and probed during attach.
+    /// Because kitty keyboard support is only discovered by [`Term::attacher`],
+    /// kitty keyboard flags are only reset when the client was attached through
+    /// an attacher that confirmed support.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::io::{self, Write};
+    ///
+    /// use shpool_vterm::{Size, Term};
+    ///
+    /// fn detach(term: &Term, client: &mut impl Write) -> io::Result<()> {
+    ///     // Call after pty output is no longer being forwarded to `client`.
+    ///     client.write_all(&term.detach_restore_codes())?;
+    ///     client.flush()
+    /// }
+    ///
+    /// let mut term = Term::new(100, Size { width: 80, height: 24 });
+    /// // An app turns on mouse tracking.
+    /// term.process(b"\x1b[?1000;1006h");
+    ///
+    /// let mut client = vec![];
+    /// detach(&term, &mut client)?;
+    /// assert!(!client.is_empty());
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    pub fn detach_restore_codes(&self) -> Vec<u8> {
+        let mut buf = vec![];
+        let controls = term::control_codes();
+        let alt_active = self.state.screen.alt_active();
+        let main_saved = self.state.screen.scrollback_saved_cursor();
+
+        // If the session is on the alt screen, clear its kitty keyboard stack
+        // while we are still on it, then leave the alt screen. Leaving the alt
+        // screen has to come before resetting links, attrs, charsets and
+        // origin mode, because `?1049l` runs DECRC and would otherwise restore
+        // them.
+        //
+        // When already on the main screen we skip `?1049l`: xterm runs DECRC
+        // unconditionally on `?1049l`, which would jump the cursor to whatever
+        // was last saved (often `(1, 1)` from the attach restore).
+        if alt_active {
+            if self.kitty_supported {
+                controls.kitty_keyboard_reset.term_input_into(&mut buf);
+            }
+            controls.disable_alt_screen.term_input_into(&mut buf);
+        }
+
+        if self.kitty_supported {
+            controls.kitty_keyboard_reset.term_input_into(&mut buf);
+        }
+
+        // Reset links, attributes, margins and modes that do not move the
+        // cursor.
+        controls.end_link.term_input_into(&mut buf);
+        controls.clear_attrs.term_input_into(&mut buf);
+        controls.disable_left_right_margin_mode.term_input_into(&mut buf);
+        reset_modes_into(&mut buf);
+        ControlCodes::xtmodkeys(4, 0).term_input_into(&mut buf);
+
+        // Both DECSTBM (`CSI r`) and DECOM (`CSI ? 6 l`) home the cursor, so
+        // only emit them when they are set, and put the cursor back where it
+        // belongs afterward.
+        let reset_scroll_region =
+            !matches!(self.state.screen.scroll_region(false), term::ScrollRegion::TrackSize);
+        let reset_origin_mode = self.state.screen.origin_mode() != OriginMode::Term
+            || (alt_active
+                && main_saved.is_some_and(|saved| saved.origin_mode != OriginMode::Term));
+        if reset_scroll_region || reset_origin_mode {
+            if reset_scroll_region {
+                controls.unset_scroll_region.term_input_into(&mut buf);
+            }
+            if reset_origin_mode {
+                controls.disable_scroll_region_origin_mode.term_input_into(&mut buf);
+            }
+            let size = self.state.screen.size;
+            if size.width > 0 && size.height > 0 {
+                let mut cursor = if alt_active {
+                    SavedCursor::or_home(main_saved).pos
+                } else {
+                    self.state.screen.cursor
+                };
+                cursor.clamp_to(size);
+                let row = u16::try_from(cursor.row.saturating_add(1)).unwrap_or(u16::MAX);
+                let col = u16::try_from(cursor.col.saturating_add(1)).unwrap_or(u16::MAX);
+                ControlCodes::cursor_position(row, col).term_input_into(&mut buf);
+            }
+        }
+
+        // Only reset user-preference state that the session actually changed,
+        // so we do not clobber the outer terminal's configured cursor style,
+        // color theme or tab stops unnecessarily.
+        if self.state.cursor_style != term::CursorStyle::Default
+            || self.state.cursor_blinking.is_some()
+        {
+            term::CursorStyle::Default.term_input_into(&mut buf);
+        }
+        for &idx in self.state.palette_overrides.keys() {
+            ControlCodes::reset_color_indices(std::iter::once(idx)).term_input_into(&mut buf);
+        }
+        for (offset, color) in self.state.functional_colors.iter().enumerate() {
+            if color.is_some() {
+                ControlCodes::reset_functional_color(offset).term_input_into(&mut buf);
+            }
+        }
+        if !self.state.has_default_tabstops() {
+            controls.decst8c.term_input_into(&mut buf);
+        }
+
+        // End any synchronized update last so all resets above flush together.
+        controls.disable_synchronized_output.term_input_into(&mut buf);
+
+        buf
+    }
+
     /// Build the buffer that `contents` returns. With `kitty`, the terminal
     /// is known to support the kitty keyboard protocol, so the buffer also
     /// resets its keyboard flags and replays the ones the app asked for.
@@ -254,34 +391,7 @@ impl Term {
         controls.disable_left_right_margin_mode.term_input_into(&mut buf);
         controls.disable_scroll_region_origin_mode.term_input_into(&mut buf);
 
-        // Insert mode would shove the contents we paint to the right,
-        // without auto-wrap long lines would pile up in the last column,
-        // and a line drawing charset would turn letters into box parts.
-        controls.disable_insert_mode.term_input_into(&mut buf);
-        controls.enable_autowrap.term_input_into(&mut buf);
-        controls.designate_g0_us_ascii.term_input_into(&mut buf);
-        controls.designate_g1_us_ascii.term_input_into(&mut buf);
-        controls.designate_g2_us_ascii.term_input_into(&mut buf);
-        controls.designate_g3_us_ascii.term_input_into(&mut buf);
-        controls.shift_in.term_input_into(&mut buf);
-
-        // An app that hid the cursor and never got the chance to show it
-        // again would leave it hidden for good, and one that turned on reverse
-        // video for the whole screen would leave every color inverted.
-        controls.show_cursor.term_input_into(&mut buf);
-        controls.disable_reverse_screen.term_input_into(&mut buf);
-
-        // These change what the terminal sends rather than what it shows,
-        // so leftovers turn keypresses, mouse movement, focus changes and
-        // pastes into garbage input for whatever is running now.
-        controls.disable_application_cursor_keys.term_input_into(&mut buf);
-        controls.disable_application_keypad_mode.term_input_into(&mut buf);
-        ControlCodes::dec_private_modes_reset(&MOUSE_MODES).term_input_into(&mut buf);
-        controls.disable_report_focus.term_input_into(&mut buf);
-        controls.disable_paste_mode.term_input_into(&mut buf);
-        // LNM makes Enter send CR LF. It makes LF do a CR too, but painting
-        // always sends CR LF anyway.
-        controls.disable_linefeed_newline_mode.term_input_into(&mut buf);
+        reset_modes_into(&mut buf);
         // The main screen's keyboard flags go in here rather than with the
         // rest of the modes, since the dump leaves the terminal on the alt
         // screen if that is where the app is.
@@ -418,15 +528,52 @@ impl std::fmt::Display for Term {
     }
 }
 
+/// Emit the control codes that reset the terminal's rendering, charset, and
+/// input/reporting modes back to their defaults without moving the cursor or
+/// clearing the screen. Shared by attach restores and detach resets.
+fn reset_modes_into(buf: &mut Vec<u8>) {
+    let controls = term::control_codes();
+
+    // Insert mode would shove printed chars to the right, without auto-wrap
+    // long lines would pile up in the last column, and a line drawing charset
+    // would turn letters into box parts.
+    controls.disable_insert_mode.term_input_into(buf);
+    controls.enable_autowrap.term_input_into(buf);
+    controls.designate_g0_us_ascii.term_input_into(buf);
+    controls.designate_g1_us_ascii.term_input_into(buf);
+    controls.designate_g2_us_ascii.term_input_into(buf);
+    controls.designate_g3_us_ascii.term_input_into(buf);
+    controls.shift_in.term_input_into(buf);
+
+    // An app that hid the cursor and never got the chance to show it again
+    // would leave it hidden for good, and one that turned on reverse video for
+    // the whole screen would leave every color inverted.
+    controls.show_cursor.term_input_into(buf);
+    controls.disable_reverse_screen.term_input_into(buf);
+
+    // These change what the terminal sends rather than what it shows, so
+    // leftovers turn keypresses, mouse movement, focus changes and pastes into
+    // garbage input for whatever is running now.
+    controls.disable_application_cursor_keys.term_input_into(buf);
+    controls.disable_application_keypad_mode.term_input_into(buf);
+    ControlCodes::dec_private_modes_reset(&MOUSE_MODES).term_input_into(buf);
+    controls.disable_report_focus.term_input_into(buf);
+    controls.disable_paste_mode.term_input_into(buf);
+    // LNM makes Enter send CR LF. It makes LF do a CR too, but painting
+    // always sends CR LF anyway.
+    controls.disable_linefeed_newline_mode.term_input_into(buf);
+}
+
 /// The mouse reporting modes we track, in the order they get replayed into
 /// a restore buffer.
 ///
-/// 1000, 1002 and 1003 select how much the client reports (press only, press
-/// plus drag, or all motion). 1005, 1006, 1015 and 1016 select how those
-/// reports are encoded. All of them change what the client writes to the pty,
-/// so dropping them on reattach leaves the client and the application
-/// disagreeing about the wire format.
-const MOUSE_MODES: [u16; 7] = [1000, 1002, 1003, 1005, 1006, 1015, 1016];
+/// 9, 1000, 1001, 1002 and 1003 select how much the client reports (X10 press
+/// only, press and release, highlight tracking, press plus drag, or all
+/// motion). 1005, 1006, 1015 and 1016 select how those reports are encoded.
+/// All of them change what the client writes to the pty, so dropping them on
+/// reattach leaves the client and the application disagreeing about the wire
+/// format.
+const MOUSE_MODES: [u16; 9] = [9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016];
 
 /// The index into `State::mouse_modes` for a DEC private mode parameter.
 fn mouse_mode_idx(param: &[u16]) -> Option<usize> {
@@ -627,6 +774,11 @@ impl State {
         if col < self.tabstops.len() {
             self.tabstops.set(col, on);
         }
+    }
+
+    /// Whether the tab stops are at the default 8-column intervals.
+    fn has_default_tabstops(&self) -> bool {
+        self.tabstops.iter().enumerate().all(|(i, bit)| *bit == (i > 0 && i % 8 == 0))
     }
 
     /// Dump the current tabstop state into the given control code

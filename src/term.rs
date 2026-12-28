@@ -694,6 +694,8 @@ test_pub! {
         pub disable_report_focus: ControlCode,
         pub enable_paste_mode: ControlCode,
         pub disable_paste_mode: ControlCode,
+        pub enable_synchronized_output: ControlCode,
+        pub disable_synchronized_output: ControlCode,
         pub enable_insert_mode: ControlCode,
         pub disable_insert_mode: ControlCode,
         pub enable_linefeed_newline_mode: ControlCode,
@@ -1360,6 +1362,16 @@ test_pub! {
             },
             disable_paste_mode: ControlCode::CSI {
                 params: smallvec![smallvec![2004]],
+                intermediates: smallvec![b'?'],
+                action: 'l',
+            },
+            enable_synchronized_output: ControlCode::CSI {
+                params: smallvec![smallvec![2026]],
+                intermediates: smallvec![b'?'],
+                action: 'h',
+            },
+            disable_synchronized_output: ControlCode::CSI {
+                params: smallvec![smallvec![2026]],
                 intermediates: smallvec![b'?'],
                 action: 'l',
             },
