@@ -1,6 +1,6 @@
 [package]
 name = "shpool-vterm"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2021"
 repository = "https://github.com/shell-pool/shpool-vterm"
 readme = "README.md"

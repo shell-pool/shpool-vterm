@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.11](https://github.com/shell-pool/shpool-vterm/compare/v0.2.10...v0.2.11) - 2026-12-28
+
+### Added
+
+- add detach_restore_codes()
+
+### Other
+
+- fuzz new API surfaces
+
 ## [0.2.10](https://github.com/shell-pool/shpool-vterm/compare/v0.2.9...v0.2.10) - 2026-12-14
 
 ### Added
